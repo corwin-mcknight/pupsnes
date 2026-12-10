@@ -4639,6 +4639,37 @@ TEST_CASE("OBJ rotation follows OAM port increments and VBlank address reload", 
   REQUIRE(f.Pixel(0) == 1U);
 }
 
+TEST_CASE("OBJ rotation on a record's last byte advances the first sprite per line", "[unit][ppu][obj-limits]") {
+  // Anomie's register doc, "Sprite Priority": when the internal OAM address
+  // rests on the last byte of a 4-byte sprite record, the rotation point
+  // becomes ((address >> 2) + Y) & 0x7F for line Y instead of a fixed index.
+  // His worked example: all 128 8x8 sprites at Y=63, $8000 to $2102/$2103,
+  // then three reads of $2138 make sprites 63-70 take priority across
+  // successive scanlines. The colours here play the same role as those
+  // indices: sprite 40 is drawn over sprite 41 unless sprite 41 is first.
+  // https://raw.githubusercontent.com/gilligan/snesdev/master/docs/snes_registers.txt
+  ObjLimitFixture f;
+  f.Sprite(40, 16, false, 0);  // tile 0 reads as colour 1
+  f.Sprite(41, 16, false, 1);  // tile 1 reads as colour 2
+  bool odd_address = false;
+  bool rotate = true;
+  SECTION("record boundary holds a fixed rotation point") {}
+  SECTION("last byte of a record advances the rotation point") { odd_address = true; }
+  SECTION("rotation disabled ignores the address") {
+    odd_address = true;
+    rotate = false;
+  }
+  f.Start(0, 0, rotate);
+  if (odd_address) {
+    for (int i = 0; i < 3; ++i) (void)BusRead(f.snes, sppu::regs::kRdOam, f.now++);
+    REQUIRE(f.snes.GetPpu().GetOamByteAddr() == 3U);
+  }
+  f.Render();
+  REQUIRE(f.Pixel(16, 40) == 1U);
+  // Only the quirk moves sprite 41 ahead of sprite 40 on the following line.
+  REQUIRE(f.Pixel(16, 41) == (rotate && odd_address ? 2U : 1U));
+}
+
 TEST_CASE("OBJ fetch limit keeps the last selected sprites and leftmost columns", "[unit][ppu][obj-limits]") {
   ObjLimitFixture f;
   bool flipped = false;

@@ -13,7 +13,7 @@ The implementation uses these dot phases:
 | Fetch graphics planes 0/1 | 272, 274, …, 338 | First VRAM word |
 | Fetch graphics planes 2/3 | 273, 275, …, 339 | Complete eight-pixel tile row |
 
-Selection starts at the rotated OAM index latched at dot 0. Fetching walks selected sprites backwards and their screen-space tile columns left to right. Fully clipped columns do not cost a fetch; X=-256 remains the hardware exception. The graphics and attributes of a fetched row are retained even if OAM, OBSEL, or VRAM changes before that row is displayed. Rectangular sprites flip their square halves vertically without exchanging the halves.
+Selection starts at the rotated OAM index latched at dot 0. That index is `(OAM address >> 2) & 0x7F`, except that when the address rests on the last byte of a 4-byte sprite record it becomes `((address >> 2) + Y) & 0x7F` for line `Y`, so the rotation point moves with the rendered line; [Anomie's register doc](https://raw.githubusercontent.com/gilligan/snesdev/master/docs/snes_registers.txt) §"Sprite Priority" states the quirk and a worked example. Fetching walks selected sprites backwards and their screen-space tile columns left to right. Fully clipped columns do not cost a fetch; X=-256 remains the hardware exception. The graphics and attributes of a fetched row are retained even if OAM, OBSEL, or VRAM changes before that row is displayed. Rectangular sprites flip their square halves vertically without exchanging the halves.
 
 **The cache stores sampled graphics, not live memory and not final RGB.** Two sets of at most 34 fetched rows separate current-line output from next-line preparation. When a visible screen first needs OBJ, the PPU composites those rows into a 256-entry buffer of palette indices and priorities. Subsequent pixels use a direct lookup. CGRAM, brightness, main/sub enables, windows and color math remain live in the ordinary pixel-composition path. Hidden OBJ therefore avoids rasterization without losing the data needed if a screen or window enables it later.
 
@@ -31,7 +31,7 @@ The broad selection and fetch windows are supported by [paulb_nl's real-console 
 
 The limit and dropout fixtures are based on [Marcus Rowe's hardware diagnostic](https://github.com/undisbeliever/snes-test-roms/blob/master/src/hardware-tests/object-dropout-test.asm). The repository has 23 focused OBJ limit/timing tests, including word-fetch boundaries, changes before and after selection, late display enabling, live palette/window changes, long-dot catch-up partitioning, and overflow lifetime. Existing priority fixtures now allow the pipeline to sample their completed setup before inspecting the result.
 
-**This does not implement every PPU bus quirk.** Active-display OAM address redirection, VRAM port access restrictions, separate PPU open-bus domains, odd-address rotation quirks, interlaced OBJ, and sub-dot forced-blank collision behavior remain outside this change. The timed-write tests deliberately exercise the current port model; they do not establish that every tested CPU write would reach the same memory address on a physical console. Exact phase edges are reference-informed and have not been newly measured on hardware.
+**This does not implement every PPU bus quirk.** Active-display OAM address redirection, VRAM port access restrictions, separate PPU open-bus domains, interlaced OBJ, and sub-dot forced-blank collision behavior remain outside this change. Odd-address priority rotation is modelled from Anomie's worked example; the two limits of that model are recorded in `CORRECTNESS_GAPS.md`. The timed-write tests deliberately exercise the current port model; they do not establish that every tested CPU write would reach the same memory address on a physical console. Exact phase edges are reference-informed and have not been newly measured on hardware.
 
 The remaining work is tracked in these focused follow-ups:
 
@@ -40,7 +40,7 @@ The remaining work is tracked in these focused follow-ups:
 | Active-display OAM address redirection | [#13](https://github.com/corwin-mcknight/pupsnes/issues/13), under the memory-port investigation in #9 |
 | VRAM port access restrictions | [#14](https://github.com/corwin-mcknight/pupsnes/issues/14), under #9 |
 | Complete PPU open-bus domains: STAT77 bit 4 uses a PPU1 read latch; write-only PPU1 readback and PPU2 remain | [#15](https://github.com/corwin-mcknight/pupsnes/issues/15) |
-| Odd-address OAM priority rotation | [#16](https://github.com/corwin-mcknight/pupsnes/issues/16) |
+| Odd-address OAM priority rotation | implemented in #16; residual model limits in #16's closing note |
 | Interlaced OBJ selection and fetching | [#17](https://github.com/corwin-mcknight/pupsnes/issues/17), coordinated with interlaced presentation in #6 |
 | Sub-dot forced-blank collisions and hardware validation of phase edges | [#18](https://github.com/corwin-mcknight/pupsnes/issues/18) |
 
