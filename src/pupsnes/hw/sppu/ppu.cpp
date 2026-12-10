@@ -1689,8 +1689,25 @@ void Ppu::StepObjPipeline() {
     obj_fetched_count_[(v_ + 1U) & 1U] = 0;
     obj_output_ = obj_pixel_lines_[v_ & 1U].data();
     obj_output_ready_ = false;
-    obj_first_ =
-        oam_priority_rotation_ ? static_cast<uint8_t>((static_cast<uint32_t>(oam_byte_addr_) >> 2U) & 0x7FU) : 0U;
+    // Priority rotation. Anomie's register doc ("Sprite Priority": "take the
+    // current internal OAM word address (not affected by OAM Address
+    // Invalidation)") makes the rotation point the CPU-visible address, which
+    // is what oam_byte_addr_ holds while rendering; the internal address that
+    // hardware invalidates during a scanline is tracked separately in #13.
+    //
+    // The same paragraph documents one oddity: when the address sits on the
+    // last byte of a 4-byte sprite record, the first sprite becomes
+    // ((address >> 2) + Y) & 0x7F for line Y instead of a fixed index, so the
+    // rotation point advances with the rendered line. Worked example: all 128
+    // 8x8 sprites at Y=63, $8000 to $2102/$2103, then three reads of $2138 —
+    // sprites 63-70 take priority on successive scanlines.
+    if (!oam_priority_rotation_) {
+      obj_first_ = 0;
+    } else {
+      uint32_t first = static_cast<uint32_t>(oam_byte_addr_) >> 2U;
+      if ((oam_byte_addr_ & 0x03U) == 0x03U) first += v_;
+      obj_first_ = static_cast<uint8_t>(first & 0x7FU);
+    }
     if (v_ >= VblankStartLine()) {
       obj_next_dot_ = sppu::regs::kDotsPerLine;
       return;
