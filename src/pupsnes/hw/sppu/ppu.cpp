@@ -247,6 +247,15 @@ void Ppu::CatchUpTo(TimeMasterT target) {
     // start cycle so EmitPixel observes the state valid at dot-start.
     const TimeMasterT dot_start_time = local_time_ - static_cast<TimeMasterDeltaT>(partial_dot_cycles_);
     DrainPendingWritesUpTo(dot_start_time);
+    if (inidisp_window_open_ && !forced_blank_ &&
+        (inidisp_window_glitch_ & sppu::regs::kInidispForcedBlankMask) != 0U && h_ >= kObjGraphicsStart &&
+        h_ < kObjGraphicsEnd &&
+        GetConsoleModelInfo(snes_->GetConsoleModelLive()).inidisp_early_blank_blocks_obj_fetch) {
+      // The transient gates only the coincident VRAM word. Consume it now,
+      // after writes have replayed and before EmitPixel clears the window.
+      SyncObjPipeline(h_);
+      if (obj_next_dot_ == h_) StepObjPipeline(/*suppress_graphics_word=*/true);
+    }
     if (h_ == obj_sync_dot_) {
       SyncObjPipeline(h_ + 1U);
       obj_sync_dot_ = sppu::regs::kDotsPerLine - 1U;
@@ -457,17 +466,17 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       // Reading does not clear overflow. Bit 4 retains PPU1 open bus, not CPU
       // open bus; bit 5 is master/slave (0). See Anomie's register document:
       // https://raw.githubusercontent.com/gilligan/snesdev/master/docs/snes_registers.txt
-      const uint8_t value = static_cast<uint8_t>(0x01U | (obj_range_over_ ? sppu::regs::kStat77RangeOverMask : 0U) |
+      const uint8_t version = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu1_version;
+      const uint8_t value = static_cast<uint8_t>(version | (obj_range_over_ ? sppu::regs::kStat77RangeOverMask : 0U) |
                                                  (obj_time_over_ ? sppu::regs::kStat77TimeOverMask : 0U));
       return read_ppu1(
           static_cast<uint8_t>(static_cast<uint32_t>(value) | (static_cast<uint32_t>(ppu1_read_latch_) & 0x10U)));
     }
     case sppu::regs::kStat78: {
-      // Bits 3:0 = PPU2 version (3 on real HW; use 3), bit 4 = NTSC/PAL
-      // (0=NTSC), bit 5 open-bus, bit 6 = H/V latch flag, bit 7 = interlace
-      // field toggle. Reading this register resets both OPHCT/OPVCT 1st/2nd
-      // flipflops and clears the latch flag.
-      uint8_t value = 0x03U;  // version
+      // Bits 3:0 = PPU2 version, bit 4 = NTSC/PAL (0=NTSC), bit 5 is
+      // open bus, bit 6 = H/V latch flag, bit 7 = interlace field toggle.
+      // Reading resets both OPHCT/OPVCT read flip-flops and clears the latch flag.
+      uint8_t value = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu2_version;
       if (field_) {
         value = static_cast<uint8_t>(value | sppu::regs::kStat78FieldMask);
       }
@@ -1101,8 +1110,8 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       ApplyInidisp(data, cycle);
       // Early-read window: if the preceding bus cycle drove different bits 7
       // or 3-0, this write's first dot renders from that byte and settles on
-      // `data` afterwards. Only composition sees the override; the register,
-      // its events, and the OBJ pipeline gates all take `data` immediately.
+      // `data` afterwards. The register, its events, and OAM operations take
+      // `data` immediately; OBJ graphics may also see the transient on 3-chip.
       constexpr uint8_t kLatchMask = sppu::regs::kInidispForcedBlankMask | sppu::regs::kInidispBrightnessMask;
       if ((prior_bus_data & kLatchMask) != (data & kLatchMask)) {
         inidisp_window_open_ = true;
@@ -1704,7 +1713,7 @@ void Ppu::SyncObjPipeline(uint32_t end_dot) {
   }
 }
 
-void Ppu::StepObjPipeline() {
+void Ppu::StepObjPipeline(bool suppress_graphics_word) {
   const uint32_t dot = obj_next_dot_;
   // OAM selection: position on even dots 0..254, range check on odd dots.
   // OAM tile setup: 270..339; VRAM words: 272..339 (two dots per tile).
@@ -1774,7 +1783,7 @@ void Ppu::StepObjPipeline() {
     // Latch planes 0/1 before sampling the next tile's OAM position.
     if (obj_tile_fetch_.valid) {
       obj_tile_fetch_.pixels = 0;
-      if (!forced_blank_) {
+      if (!forced_blank_ && !suppress_graphics_word) {
         obj_tile_fetch_.pixels = kExpandedPlane[GetVramByte(obj_tile_fetch_.byte_address)] |
                                  (kExpandedPlane[GetVramByte(obj_tile_fetch_.byte_address + 1U)] << 1U);
       }
@@ -1799,7 +1808,7 @@ void Ppu::StepObjPipeline() {
       }
     }
   } else {
-    if (obj_tile_fetch_.valid && !forced_blank_) FinishObjTile();
+    if (obj_tile_fetch_.valid && !forced_blank_ && !suppress_graphics_word) FinishObjTile();
     obj_tile_fetch_.valid = false;
     if (obj_fetch_position_valid_ && !forced_blank_) PrepareObjTile();
   }

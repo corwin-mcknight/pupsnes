@@ -110,6 +110,7 @@ void pupsnes::SNES::LoadSpc(const SpcFile& file) {
 }
 
 void pupsnes::SNES::Reset() {
+  console_model_live_ = console_model_pending_;
   // Construct the requested DSP backend on reset; pending UI changes do not
   // replace an active backend or discard its register state mid-run.
   sdsp_mode_live_ = sdsp_mode_pending_;

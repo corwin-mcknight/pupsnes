@@ -415,9 +415,11 @@ class Ppu : public Device {
   static constexpr std::size_t kObjLineCap = 32;
   static constexpr uint8_t kObjTileCap = 34;
   static constexpr uint32_t kObjFetchStart = 270;
+  static constexpr uint32_t kObjGraphicsStart = kObjFetchStart + 2U;
+  static constexpr uint32_t kObjGraphicsEnd = kObjGraphicsStart + 2U * kObjTileCap;
   [[nodiscard]] ObjPosition ReadObjPosition(uint8_t index) const;
   void SyncObjPipeline(uint32_t end_dot);
-  void StepObjPipeline();
+  void StepObjPipeline(bool suppress_graphics_word = false);
   void PrepareObjTile();
   void FinishObjTile();
   void BuildObjPixels();
@@ -461,7 +463,8 @@ class Ppu : public Device {
   // INIDISP early-read window. The PPU latches the data bus one clock before a
   // write's data cycle, so the preceding bus byte supplies bits 7 and 3-0 for
   // the write's first dot. The register itself takes the written value
-  // immediately; the window overrides composition for that dot only.
+  // immediately; the window affects composition and, on 3-chip, can suppress
+  // the coincident OBJ graphics word without gating OAM work.
   bool inidisp_window_open_ = false;
   uint8_t inidisp_window_glitch_ = 0;
 

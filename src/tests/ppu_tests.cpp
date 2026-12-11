@@ -4596,8 +4596,9 @@ struct ObjLimitFixture {
   static constexpr uint8_t kY = 40;
   static constexpr TimeMasterT kAfterLine = 42U * 1364U;
 
-  ObjLimitFixture() {
-    snes.GetPpu().Reset();
+  explicit ObjLimitFixture(ConsoleModel model = ConsoleModel::kThreeChip) {
+    snes.SetConsoleModelPending(model);
+    snes.Reset();
     Write(sppu::regs::kVmain, 0x80U);
     for (uint8_t color = 1; color <= 8U; ++color) {
       WriteCgramWord(snes, static_cast<uint8_t>(0x80U + color), color, now);
@@ -5011,6 +5012,31 @@ TEST_CASE("OBJ forced blank during graphics fetch suppresses the fetched tile", 
   f.Render();
   REQUIRE(f.Pixel(40) == 0U);
   REQUIRE(f.Pixel(40, 41) == 1U);
+}
+
+TEST_CASE("INIDISP stale forced blank disrupts only the overlapping OBJ graphics word on 3-chip",
+          "[unit][ppu][inidisp][obj-timing][model]") {
+  for (const auto model : {ConsoleModel::kEarlyThreeChip, ConsoleModel::kThreeChip, ConsoleModel::kOneChip}) {
+    for (const uint32_t dot : {2U, 271U, 272U, 273U}) {
+      CAPTURE(static_cast<int>(model), dot);
+      ObjLimitFixture f(model);
+      f.Sprite(0, 80, false, 1);  // Fetched second, colour 2.
+      f.Sprite(1, 40);            // Fetched first, colour 1 (low planes only).
+      f.Start();
+      f.now = ObjDotTime(40, dot);
+      BusWrite(f.snes, 0x7E0000U, 0x8FU, f.now - 6U);
+      f.Write(sppu::regs::kInidisp, 0x0FU);  // Register already says unblanked.
+      (void)f.Flags(f.now + 1U);             // Let a mid-dot read drain the write first.
+      f.Render();
+
+      // The missing sliver is this model's approximation, not a claim that
+      // real hardware always returns transparent pixels for a missed word.
+      const bool missed_word = model != ConsoleModel::kOneChip && dot >= 272U;
+      CHECK(f.Pixel(40, 40) == (missed_word ? 0U : 1U));
+      CHECK(f.Pixel(80, 40) == 2U);  // The next tile still fetches normally.
+      CHECK(f.Pixel(40, 41) == 1U);  // The transient does not carry to the next row.
+    }
+  }
 }
 
 TEST_CASE("OBJ rotation is latched at selection start rather than the first pixel", "[unit][ppu][obj-timing]") {

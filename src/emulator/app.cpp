@@ -24,6 +24,7 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include "frontend/console_model_menu.h"
 #include "frontend/opengl_headers.h"
 #include "pupsnes/core/scheduler.h"
 #include "pupsnes/hw/5a22/cpu.h"
@@ -649,6 +650,7 @@ void EmulatorApp::RenderMenuBar() {
   }
 
   if (ImGui::BeginMenu("Emulation")) {
+    if (frontend::RenderConsoleModelMenu(snes_)) SaveConfig();
     const bool can_run = loaded_rom_;
     if (ImGui::MenuItem(ui_state_.paused ? "Resume" : "Pause", "Space", false, can_run)) {
       TogglePlayback();
@@ -1087,6 +1089,8 @@ void EmulatorApp::LoadConfig() {
       ui_state_.load_rom_dir = value;
     } else if (key == "speed_multiplier") {
       if (const auto parsed = frontend::ParseFiniteSetting(value, 0.001F, 10.0F)) ui_state_.speed_multiplier = *parsed;
+    } else if (key == "console_model") {
+      if (const auto parsed = ParseConsoleModel(value)) snes_.SetConsoleModelPending(*parsed);
     } else if (key == "sdsp_mode") {
       if (const auto parsed = frontend::ParseSoundQuality(value)) snes_.SetSdspModePending(*parsed);
     } else if (key == "sdsp_backend") {
@@ -1111,6 +1115,7 @@ void EmulatorApp::SaveConfig() {
   stream << "speed_multiplier=" << ui_state_.speed_multiplier << "\n";
   stream << "maintain_aspect=" << (ui_state_.maintain_aspect ? 1 : 0) << "\n";
   stream << "integer_scale=" << (ui_state_.integer_scale ? 1 : 0) << "\n";
+  stream << "console_model=" << GetConsoleModelInfo(snes_.GetConsoleModelPending()).setting << "\n";
   stream << "sdsp_mode=" << static_cast<int>(snes_.GetSdspModePending()) << "\n";
   stream << "sdsp_backend=" << frontend::SdspBackendSetting(snes_.GetSdspBackendPending()) << "\n";
   frontend::WriteAudioSettings(stream, audio_output_.GetSettings());

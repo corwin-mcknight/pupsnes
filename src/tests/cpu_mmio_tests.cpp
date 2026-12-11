@@ -9,6 +9,48 @@
 
 using namespace pupsnes;  // NOLINT(google-build-using-namespace)
 
+TEST_CASE("Console model changes on reset and supplies the hardware version nibbles", "[unit][cpu_mmio][ppu][model]") {
+  SNES snes;
+  const auto read_version = [&](uint16_t reg) {
+    const auto plan = snes.GetSystemBus().Plan(reg, BusAccessType::kRead);
+    return snes.GetSystemBus().Follow(plan, 0, 0).data & 0x0FU;
+  };
+  const auto check_model = [&](ConsoleModel model, uint8_t cpu, uint8_t ppu2) {
+    CHECK(snes.GetConsoleModelLive() == model);
+    CHECK(read_version(CpuMmio::kRdNmiOffset) == cpu);
+    CHECK(read_version(sppu::regs::kStat77) == 1U);
+    CHECK(read_version(sppu::regs::kStat78) == ppu2);
+  };
+
+  check_model(ConsoleModel::kThreeChip, 2U, 3U);
+  snes.SetConsoleModelPending(ConsoleModel::kEarlyThreeChip);
+  CHECK(snes.GetConsoleModelPending() == ConsoleModel::kEarlyThreeChip);
+  check_model(ConsoleModel::kThreeChip, 2U, 3U);
+  snes.Reset();
+  check_model(ConsoleModel::kEarlyThreeChip, 1U, 1U);
+
+  snes.SetConsoleModelPending(ConsoleModel::kOneChip);
+  check_model(ConsoleModel::kEarlyThreeChip, 1U, 1U);
+  snes.Reset();
+  check_model(ConsoleModel::kOneChip, 2U, 3U);
+
+  snes.SetConsoleModelPending(ConsoleModel::kThreeChip);
+  snes.Reset();
+  check_model(ConsoleModel::kThreeChip, 2U, 3U);
+}
+
+TEST_CASE("Console model config keys are stable and distinct", "[unit][model]") {
+  CHECK(ParseConsoleModel("3chip") == ConsoleModel::kThreeChip);
+  CHECK(ParseConsoleModel("early-3chip") == ConsoleModel::kEarlyThreeChip);
+  CHECK(ParseConsoleModel("1chip") == ConsoleModel::kOneChip);
+  CHECK_FALSE(ParseConsoleModel(""));
+  CHECK_FALSE(ParseConsoleModel("1chip-extra"));
+  for (const auto& info : kConsoleModels) {
+    CHECK(GetConsoleModelInfo(info.model).setting == info.setting);
+    CHECK(ParseConsoleModel(info.setting) == info.model);
+  }
+}
+
 TEST_CASE("CpuMmio maps $4200-$43FF on banks $00 and $80 as kSameClockMmio", "[unit][cpu_mmio]") {
   SNES snes;
   const auto debug_read_00 = snes.system_bus->DebugRead(0x00'4200U);
@@ -146,7 +188,7 @@ TEST_CASE("RDNMI ($4210) latches bit 7 at VBlank entry and clears on read", "[un
   auto result = snes.system_bus->Follow(plan, /*current_time=*/0, 0);
   REQUIRE(result.outcome == BusPlanOutcome::kInlineComplete);
   REQUIRE((result.data & CpuMmio::kRdNmiVblankFlagMask) == 0);
-  REQUIRE((result.data & CpuMmio::kRdNmiVersionMask) == CpuMmio::kRdNmiCpuVersion);
+  REQUIRE((result.data & CpuMmio::kRdNmiVersionMask) == 2U);
 
   // Inside VBlank: bit 7 set on the first read.
   constexpr TimeMasterT kStartOfV225 = 225U * 1364U;
@@ -158,7 +200,7 @@ TEST_CASE("RDNMI ($4210) latches bit 7 at VBlank entry and clears on read", "[un
   BusPlan plan3 = snes.system_bus->Plan(0x00'4210U, BusAccessType::kRead);
   result = snes.system_bus->Follow(plan3, kStartOfV225 + 100, 0);
   REQUIRE((result.data & CpuMmio::kRdNmiVblankFlagMask) == 0);
-  REQUIRE((result.data & CpuMmio::kRdNmiVersionMask) == CpuMmio::kRdNmiCpuVersion);
+  REQUIRE((result.data & CpuMmio::kRdNmiVersionMask) == 2U);
 }
 
 TEST_CASE("HVBJOY ($4212) reports HBlank bit inside the end-of-line pause", "[unit][cpu_mmio]") {

@@ -72,7 +72,6 @@ class CpuMmio : public Device {
   static constexpr uint32_t kRdNmiOffset = 0x4210U;
   static constexpr uint8_t kRdNmiVblankFlagMask = 0x80U;
   static constexpr uint8_t kRdNmiVersionMask = 0x0FU;
-  static constexpr uint8_t kRdNmiCpuVersion = 0x02U;
   static constexpr uint8_t kRdNmiDrivenMask = kRdNmiVblankFlagMask | kRdNmiVersionMask;
 
   // HVBJOY ($4212): bit 7 = V-Blank flag, bit 6 = H-Blank flag, bit 0 = auto-
