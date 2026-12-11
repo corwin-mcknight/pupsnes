@@ -476,19 +476,23 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
     case sppu::regs::kStat78: {
       // Bits 3:0 = PPU2 version, bit 4 = NTSC/PAL (0=NTSC), bit 5 is
       // open bus, bit 6 = H/V latch flag, bit 7 = interlace field toggle.
-      // Reading resets both OPHCT/OPVCT read flip-flops and clears the latch flag.
+      // WRIO.7 low holds bit 6 high. Only a high-gate read acknowledges
+      // the pending capture, but every read restarts both counter ports.
       uint8_t value = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu2_version;
       if (field_) {
         value = static_cast<uint8_t>(value | sppu::regs::kStat78FieldMask);
       }
-      if (hv_latch_flag_) {
+      const bool latch_enabled = snes_->cpu_mmio->IsHvLatchEnabled();
+      if (!latch_enabled || hv_latch_flag_) {
         value = static_cast<uint8_t>(value | sppu::regs::kStat78LatchFlagMask);
       }
       const uint8_t driven = static_cast<uint8_t>(sppu::regs::kStat78VersionMask | sppu::regs::kStat78PalMask |
                                                   sppu::regs::kStat78FieldMask | sppu::regs::kStat78LatchFlagMask);
       ophct_read_high_ = false;
       opvct_read_high_ = false;
-      hv_latch_flag_ = false;
+      if (latch_enabled) {
+        hv_latch_flag_ = false;
+      }
       return ReadPpuBus(ppu2_read_latch_, value, driven);
     }
     default: {

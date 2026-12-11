@@ -139,17 +139,21 @@ TEST_CASE("WRIO bit 7 falling edge latches H/V and gates SLHV", "[unit][cpu_mmio
   (void)snes.system_bus->Follow(write, /*current_time=*/1028, 0);
   REQUIRE(ppu.GetOphct() == 256U);
 
-  // Clear the status flag, then prove SLHV is inert while WRIO.7 is low.
+  // STAT78 leaves the flag set and SLHV cannot recapture while WRIO.7 is low.
   BusPlan read = snes.system_bus->Plan(sppu::regs::kStat78, BusAccessType::kRead);
   (void)snes.system_bus->Follow(read, /*current_time=*/1029, 0);
   read = snes.system_bus->Plan(sppu::regs::kSlhv, BusAccessType::kRead);
   (void)snes.system_bus->Follow(read, /*current_time=*/1032, 0);
   REQUIRE(ppu.GetOphct() == 256U);
-  REQUIRE_FALSE(ppu.GetHvLatchFlag());
+  REQUIRE(ppu.GetHvLatchFlag());
 
   // Raising WRIO.7 merely re-enables the gate; the next SLHV read captures.
   write = snes.system_bus->Plan(CpuMmio::kWrioOffset, BusAccessType::kWrite, 0x80U);
   (void)snes.system_bus->Follow(write, /*current_time=*/1033, 0);
+  REQUIRE(ppu.GetOphct() == 256U);
+  read = snes.system_bus->Plan(sppu::regs::kStat78, BusAccessType::kRead);
+  REQUIRE((snes.system_bus->Follow(read, /*current_time=*/1034, 0).data & sppu::regs::kStat78LatchFlagMask) != 0U);
+  REQUIRE_FALSE(ppu.GetHvLatchFlag());
   read = snes.system_bus->Plan(sppu::regs::kSlhv, BusAccessType::kRead);
   (void)snes.system_bus->Follow(read, /*current_time=*/1036, 0);
   REQUIRE(ppu.GetOphct() == 259U);
