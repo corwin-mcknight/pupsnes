@@ -4281,6 +4281,87 @@ TEST_CASE("Mode 7 HDMA leaves a static frame unchanged after ten seconds", "[int
   }
 }
 
+TEST_CASE("OAM rotation ROM parks all byte phases and identifies each winning OBJ", "[integration][ppu][oam]") {
+  std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / "ppu_oam_rotation.sfc", std::ios::binary);
+  REQUIRE(input.good());
+  const std::vector<uint8_t> rom{std::istreambuf_iterator<char>(input), {}};
+  REQUIRE(rom.size() == 32768U);
+  REQUIRE(rom[0x7FD7] == 5U);
+  uint16_t sum = 0;
+  for (auto byte : rom) sum += byte;
+  REQUIRE((rom[0x7FDE] | (rom[0x7FDF] << 8)) == sum);
+  REQUIRE((rom[0x7FDC] | (rom[0x7FDD] << 8)) == (sum ^ 0xFFFF));
+
+  SNES snes;
+  REQUIRE(snes.LoadRom(rom).ok);
+  snes.Reset();
+  auto& ppu = snes.GetPpu();
+  constexpr TimeMasterT frame = 262U * 1364U;
+  bool started = false;
+  unsigned fields = 0;
+  for (unsigned n = 1; n <= 72 && fields < 65; ++n) {
+    REQUIRE_FALSE(tools::DriveMachineToMasterTime(snes, n * frame + 100U * 1364U).has_value());
+    (void)BusRead(snes, sppu::regs::kStat77, snes.GetMasterTime());
+    if (!started && ppu.GetCgram()[0] != 0x1084U) continue;
+    started = true;
+    CAPTURE(n, fields);
+    const unsigned phase = (fields / 8) % 8;
+    REQUIRE(ppu.GetOamByteAddrReload() == 68);
+    REQUIRE(ppu.GetOamByteAddr() == 68 + phase % 4);
+    REQUIRE(ppu.GetOamPriorityRotation() == (phase >= 4));
+
+    // The front buffer is the previous field, including across case boundaries.
+    ++fields;
+    if (fields == 1) continue;
+    const unsigned previous = (fields - 2) / 8;
+    const auto view = ppu.BuildFrontView();
+    REQUIRE(view.width == 256);
+    REQUIRE(view.height == 224);
+    const unsigned backdrop = 0x1084 + ((previous & 4) ? 12 : 0) + ((previous & 2) ? 384 : 0) +
+                              ((previous & 1) ? 12288 : 0);
+    for (unsigned y = 62; y <= 71; ++y) {
+      const unsigned winner = previous < 4 ? 0 : previous == 7 ? 17 + y : 17;
+      for (unsigned x = 123; x <= 132; ++x) {
+        CAPTURE(previous, x, y);
+        unsigned expected = backdrop;
+        if (y >= 63 && y <= 70 && x >= 124 && x <= 131) {
+          expected = ((128 + winner) & (128U >> (x - 124))) ? 0x7FFF : 0;
+        }
+        REQUIRE(view.pixels[y * view.stride + x] == expected);
+      }
+    }
+  }
+  REQUIRE(fields == 65);
+
+  // Read back VRAM and both OAM tables only after the last measurement.
+  // Check even the IDs that never win under this model.
+  REQUIRE(ppu.GetObjSizeSelect() == 0);
+  REQUIRE(ppu.GetObjRegion0Word() == 0);
+  auto now = snes.GetMasterTime();
+  BusWrite(snes, sppu::regs::kInidisp, 0x80, now++);
+  BusWrite(snes, sppu::regs::kVmAddL, 0, now++);
+  BusWrite(snes, sppu::regs::kVmAddH, 0, now++);
+  (void)BusRead(snes, sppu::regs::kRdVramH, now++);  // Prime the read pipeline.
+  for (unsigned id = 0; id < 128; ++id) {
+    for (unsigned word = 0; word < 16; ++word) {
+      CAPTURE(id, word);
+      REQUIRE(BusRead(snes, sppu::regs::kRdVramL, now++).data == (word < 8 ? 127 - id : 0));
+      REQUIRE(BusRead(snes, sppu::regs::kRdVramH, now++).data == (word < 8 ? 128 + id : 0));
+    }
+  }
+
+  BusWrite(snes, sppu::regs::kOamAddL, 0, now++);
+  BusWrite(snes, sppu::regs::kOamAddH, 0, now++);
+  for (unsigned i = 0; i < 128; ++i) {
+    CAPTURE(i);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 124);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 63);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == i);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 0);
+  }
+  for (unsigned i = 0; i < 32; ++i) REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 0);
+}
+
 TEST_CASE("Mosaic ROM repeats each 4x4 source block across the framebuffer", "[integration][ppu][mosaic]") {
   std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / "ppu_mosaic.sfc", std::ios::binary);
   REQUIRE(input.good());
