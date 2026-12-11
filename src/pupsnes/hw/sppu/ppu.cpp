@@ -18,6 +18,13 @@ namespace pupsnes {
 
 namespace {
 
+// Resolve floating bits on the chip's own bus before driving the full byte
+// onto the CPU bus. See docs/ppu-open-bus.md for the register map.
+MmioReadResult ReadPpuBus(uint8_t& latch, uint8_t value, uint8_t driven = 0xFFU) {
+  latch = static_cast<uint8_t>((value & driven) | (latch & static_cast<uint8_t>(~driven)));
+  return {latch, 0xFFU};
+}
+
 // Pack two VRAM bytes (low, high) into a 16-bit word for the prefetch buffer.
 constexpr uint16_t PackWord(uint8_t lo, uint8_t hi) {
   return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8));
@@ -95,6 +102,7 @@ void Ppu::Reset() {
   shadow_.fill(0);
   // Deterministic emulator reset value; hardware power-on charge is unspecified.
   ppu1_read_latch_ = 0;
+  ppu2_read_latch_ = 0;
   // INIDISP power-on: forced blank set, brightness 0. ROMs disable forced
   // blank and ramp brightness in their init code.
   forced_blank_ = true;
@@ -414,14 +422,10 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
     return {0x00U, 0x00U};
   }
 
-  const auto read_ppu1 = [this](uint8_t value) -> MmioReadResult {
-    ppu1_read_latch_ = value;
-    return {value, 0xFFU};
-  };
   switch (reg) {
-    case sppu::regs::kMpyL: return read_ppu1(static_cast<uint8_t>(m7_product_ & 0xFFU));
-    case sppu::regs::kMpyM: return read_ppu1(static_cast<uint8_t>((m7_product_ >> 8U) & 0xFFU));
-    case sppu::regs::kMpyH: return read_ppu1(static_cast<uint8_t>((m7_product_ >> 16U) & 0xFFU));
+    case sppu::regs::kMpyL: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>(m7_product_ & 0xFFU));
+    case sppu::regs::kMpyM: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>((m7_product_ >> 8U) & 0xFFU));
+    case sppu::regs::kMpyH: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>((m7_product_ >> 16U) & 0xFFU));
     case sppu::regs::kSlhv: {
       // Dummy-read latches the current H/V counters into OPHCT/OPVCT and
       // sets the latch flag (STAT78.bit6). Per fullsnes the gating condition
@@ -434,30 +438,28 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
     case sppu::regs::kRdOam: {
       const uint8_t value = ReadOamByte(oam_byte_addr_);
       oam_byte_addr_ = static_cast<uint16_t>((oam_byte_addr_ + 1U) & 0x3FFU);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdVramL: {
       const uint8_t value = static_cast<uint8_t>(vram_prefetch_ & 0xFFU);
       MaybeAdvanceVramReadOnPort(/*is_high_port=*/false);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdVramH: {
       const uint8_t value = static_cast<uint8_t>((vram_prefetch_ >> 8) & 0xFFU);
       MaybeAdvanceVramReadOnPort(/*is_high_port=*/true);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdCgram: {
       const uint16_t word = (*cgram_)[cgadd_];
       if (!cgram_read_latch_high_) {
         cgram_read_latch_high_ = true;
-        return {static_cast<uint8_t>(word & 0xFFU), 0xFFU};
+        return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(word & 0xFFU));
       }
       cgram_read_latch_high_ = false;
       const uint8_t high_byte = static_cast<uint8_t>((word >> 8) & 0x7FU);
       cgadd_ = static_cast<uint8_t>(cgadd_ + 1U);
-      // Bit 7 of CGRAM high-byte reads is open-bus — only bits 6:0 are
-      // driven by the PPU. The bus merges the floating bit from the latch.
-      return {high_byte, 0x7FU};
+      return ReadPpuBus(ppu2_read_latch_, high_byte, 0x7FU);
     }
     case sppu::regs::kOphct: return ReadOpct(ophct_, ophct_read_high_);
     case sppu::regs::kOpvct: return ReadOpct(opvct_, opvct_read_high_);
@@ -469,8 +471,7 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       const uint8_t version = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu1_version;
       const uint8_t value = static_cast<uint8_t>(version | (obj_range_over_ ? sppu::regs::kStat77RangeOverMask : 0U) |
                                                  (obj_time_over_ ? sppu::regs::kStat77TimeOverMask : 0U));
-      return read_ppu1(
-          static_cast<uint8_t>(static_cast<uint32_t>(value) | (static_cast<uint32_t>(ppu1_read_latch_) & 0x10U)));
+      return ReadPpuBus(ppu1_read_latch_, value, 0xEFU);
     }
     case sppu::regs::kStat78: {
       // Bits 3:0 = PPU2 version, bit 4 = NTSC/PAL (0=NTSC), bit 5 is
@@ -488,13 +489,16 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       ophct_read_high_ = false;
       opvct_read_high_ = false;
       hv_latch_flag_ = false;
-      return {value, driven};
+      return ReadPpuBus(ppu2_read_latch_, value, driven);
     }
-    default:
-      // Every other port in $2100-$213F reads as pure open-bus per
-      // "correct from the start": write-only registers (INIDISP, VMAIN, etc.)
-      // surface bus-driven bits rather than returning zero.
+    default: {
+      // Only $21x4-$21x6 and $21x8-$21xA (x = 0, 1, 2) expose PPU1.
+      const uint16_t port = reg & 0x0FU;
+      if (reg < 0x2130U && ((port >= 4U && port <= 6U) || (port >= 8U && port <= 10U))) {
+        return {ppu1_read_latch_, 0xFFU};
+      }
       return {0x00U, 0x00U};
+    }
   }
 }
 
@@ -1411,10 +1415,10 @@ MmioReadResult Ppu::ReadOpct(uint16_t counter, bool& read_high) {
   // to open-bus per fullsnes).
   if (!read_high) {
     read_high = true;
-    return {static_cast<uint8_t>(counter & 0xFFU), 0xFFU};
+    return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(counter & 0xFFU));
   }
   read_high = false;
-  return {static_cast<uint8_t>((counter >> 8) & 0x01U), sppu::regs::kOpctHighDrivenMask};
+  return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(counter >> 8), sppu::regs::kOpctHighDrivenMask);
 }
 
 void Ppu::WriteM7Parameter(uint16_t& parameter, uint8_t data) {

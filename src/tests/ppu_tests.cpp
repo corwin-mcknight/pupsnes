@@ -140,19 +140,27 @@ TEST_CASE("SETINI bit 2 decodes overscan flag", "[unit][ppu]") {
   REQUIRE(ppu.IsOverscan() == false);
 }
 
-TEST_CASE("Write-only PPU ports read as open-bus merged with last bus value", "[unit][ppu]") {
+TEST_CASE("Write-only PPU reads select PPU1 or CPU open bus by address", "[unit][ppu]") {
   SNES snes;
-  Ppu& ppu = snes.GetPpu();
-  ppu.Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kM7A, 0xD6, now++);
+  BusWrite(snes, sppu::regs::kM7A, 0, now++);
+  BusWrite(snes, sppu::regs::kM7B, 1, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kMpyL, now++).data == 0xD6);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
 
-  // Prime the bus latch: a fully-driven write to WRAM leaves 0xA5 on the bus.
-  BusWrite(snes, 0x7E0000, 0xA5, /*now=*/10);
-
-  // Read a write-only port (INIDISP is write-only). PPU returns {0, 0x00}
-  // so the bus merge yields the last latch value, 0xA5.
-  BusFollowResult result = BusRead(snes, sppu::regs::kInidisp, /*now=*/20);
-  REQUIRE(result.outcome == BusPlanOutcome::kInlineComplete);
-  REQUIRE(result.data == 0xA5);
+  constexpr std::array<uint16_t, 18> kPpu1Ports{0x2104, 0x2105, 0x2106, 0x2108, 0x2109, 0x210A, 0x2114, 0x2115, 0x2116,
+                                                0x2118, 0x2119, 0x211A, 0x2124, 0x2125, 0x2126, 0x2128, 0x2129, 0x212A};
+  for (uint16_t reg = 0x2100; reg <= 0x2133; ++reg) {
+    CAPTURE(reg);
+    BusWrite(snes, sppu::regs::kVmain, 0xA5, now++);
+    const bool ppu1 = std::find(kPpu1Ports.begin(), kPpu1Ports.end(), reg) != kPpu1Ports.end();
+    REQUIRE(BusRead(snes, reg, now++).data == (ppu1 ? 0xD6 : 0xA5));
+  }
+  REQUIRE(BusRead(snes, sppu::regs::kStat77, now++).data == 0x11);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kVmain, now++).data == 0x11);
+  REQUIRE(BusRead(snes, sppu::regs::kInidisp, now++).data == 0x11);
 }
 
 TEST_CASE("CGDATA write-twice stores 15-bit word and auto-increments CGADD", "[unit][ppu]") {
@@ -426,20 +434,55 @@ TEST_CASE("STAT77 reset does not inherit a previously seeded PPU1 latch", "[unit
   REQUIRE(BusRead(snes, sppu::regs::kStat77, now++).data == 0x01U);
 }
 
-TEST_CASE("STAT78 surfaces version, PAL=0, field toggle, and open-bus bits", "[unit][ppu]") {
+TEST_CASE("CGRAM, counters and STAT78 share PPU2 across blanking and unrelated bus accesses", "[unit][ppu]") {
   SNES snes;
-  Ppu& ppu = snes.GetPpu();
-  ppu.Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0xA7, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0x15, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0xA7);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  now = 225U * sppu::regs::kNormalLineCycles;
+  BusWrite(snes, sppu::regs::kInidisp, 0x80, now++);
+  (void)BusRead(snes, sppu::regs::kStat77, now++);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xA6);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0x95);
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
+}
 
-  // Same latch priming trick: 0xFF means every open-bus bit surfaces as 1.
-  BusWrite(snes, 0x7E0000, 0xFF, /*now=*/0);
-  BusFollowResult stat = BusRead(snes, sppu::regs::kStat78, /*now=*/1);
-  // Driven bits: version=0x03 (bits 3:0), PAL=0 (bit 4), latch flag=0
-  // (bit 6), field=0 on reset (bit 7). Only bit 5 is open-bus, so it
-  // surfaces as 1 from the latch.
-  // Expected: 0b 0 0 1 0 0011 = 0x23.
-  REQUIRE(stat.data == 0x23);
-  (void)ppu;
+TEST_CASE("STAT78 retains PPU2 bit 5 and replaces bit 7 for the next CGRAM high read", "[unit][ppu]") {
+  SNES snes;
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0xA0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0x15, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0xA0);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x23);
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0x15);
+}
+
+TEST_CASE("Counter low reads replace PPU2 across ports and reset clears the latch", "[unit][ppu]") {
+  SNES snes;
+  TimeMasterT now = 0xABU * sppu::regs::kNormalLineCycles + 0x26U * 4U;
+  (void)BusRead(snes, sppu::regs::kSlhv, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  BusWrite(snes, 0x7E0000, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xAB);
+  BusWrite(snes, 0x7E0000, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0xAA);
+  snes.GetPpu().Reset();
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
 }
 
 TEST_CASE("M7 multiplier exposes the signed 24-bit product through MPYL/M/H", "[unit][ppu]") {
@@ -589,16 +632,10 @@ TEST_CASE("OPHCT latches H counter values above 0xFF and exposes bit 8 on 2nd re
   REQUIRE(ppu.GetOphct() == 256U);
   REQUIRE(ppu.GetOpvct() == 0U);
 
-  // Consume the low byte first (a fully-driven read clobbers the bus latch
-  // to 0x00, so we have to re-prime open-bus between the two reads).
-  BusFollowResult oph_lo = BusRead(snes, sppu::regs::kOphct, /*now=*/1026);
-  REQUIRE(oph_lo.data == 0x00);  // 256 & 0xFF
-  // Re-prime open-bus to 0xFE so the 2nd-read masking is observable: only
-  // bit 0 is driven by the device; bits 7:1 must surface from the latch.
+  // CPU traffic cannot replace the zero upper bits from the PPU2 low read.
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, /*now=*/1026).data == 0x00);
   BusWrite(snes, 0x7E0000, 0xFE, /*now=*/1027);
-  BusFollowResult oph_hi = BusRead(snes, sppu::regs::kOphct, /*now=*/1028);
-  // bit 0 driven (=1 since 256 >> 8 == 1); bits 7:1 = 0xFE from latch.
-  REQUIRE(oph_hi.data == 0xFF);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, /*now=*/1028).data == 0x01);
 }
 
 TEST_CASE("OPVCT latches V counter values above 0xFF and exposes bit 8 on 2nd read", "[unit][ppu]") {
@@ -614,8 +651,7 @@ TEST_CASE("OPVCT latches V counter values above 0xFF and exposes bit 8 on 2nd re
 
   REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 1U).data == 0x00);
   BusWrite(snes, 0x7E0000, 0xFE, kLine256Start + 2U);
-  // Only counter bit 8 drives bit 0; the primed PPU2 open-bus bits remain 1.
-  REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 3U).data == 0xFF);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 3U).data == 0x01);
 }
 
 TEST_CASE("STAT78 read resets both OPHCT and OPVCT 1st/2nd flipflops and clears the latch flag", "[unit][ppu]") {
