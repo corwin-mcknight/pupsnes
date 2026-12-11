@@ -5259,3 +5259,31 @@ TEST_CASE("Interlace weaves successive low-resolution fields and exits without s
   ppu.CatchUpTo(third + 2U * kPeriod);
   REQUIRE(ppu.BuildFrontView().height == 224U);
 }
+
+TEST_CASE("Hires OBJ covers two samples per dot and ranks against both BG priorities", "[unit][ppu][hires]") {
+  for (uint8_t mode : {uint8_t{5}, uint8_t{6}}) {
+    ObjLimitFixture f;
+    f.Write(sppu::regs::kBgmode, mode);
+    f.Write(sppu::regs::kTm, 0x11U);
+    f.Write(sppu::regs::kTs, 0x11U);
+    f.Write(sppu::regs::kBg1Sc, 0x40U);
+    WriteCgramWord(f.snes, 1U, 31U, f.now);
+    WriteCgramWord(f.snes, 2U, 31U, f.now);
+    // The fixture's adjacent OBJ characters are solid indices 1 and 2.
+    // Use the same characters for BG1, with a distinct palette.
+    for (uint8_t i = 0; i < 8U; ++i) {
+      f.Sprite(i, i * 8, false, 0, static_cast<uint8_t>((i % 4U) << 4U));
+      WriteVramWord(f.snes, static_cast<uint16_t>(0x4000U + 5U * 32U + i), i < 4U ? 0U : 0x2000U, f.now);
+    }
+    f.Start();
+    f.Render();
+    const auto view = f.snes.GetPpu().BuildFrontView();
+    REQUIRE(view.width == 512U);
+    for (uint32_t x = 0; x < 128U; ++x) {
+      CAPTURE(mode, x);
+      const auto priority = x / 16U % 4U;
+      const bool obj_wins = priority >= (x < 64U ? 1U : 3U);
+      REQUIRE(f.Pixel(x) == (obj_wins ? 1U : 31U));
+    }
+  }
+}

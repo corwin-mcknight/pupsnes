@@ -38,8 +38,8 @@ TEST_CASE("Hires ROMs match the full priority, flip, fine scroll and offset patt
     bool woven;
     const char* name;
   };
-  for (const auto& [mode, woven, name] : {Scene{5U, false, "ppu_mode5.sfc"}, Scene{6U, false, "ppu_mode6.sfc"},
-                                        Scene{5U, true, "ppu_mode5i.sfc"}}) {
+  for (const auto& [mode, woven, name] :
+       {Scene{5U, false, "ppu_mode5.sfc"}, Scene{6U, false, "ppu_mode6.sfc"}, Scene{5U, true, "ppu_mode5i.sfc"}}) {
     CAPTURE(name);
     std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / name, std::ios::binary);
     REQUIRE(input.good());
@@ -48,9 +48,8 @@ TEST_CASE("Hires ROMs match the full priority, flip, fine scroll and offset patt
     REQUIRE(snes.LoadRom(rom).ok);
     snes.Reset();
     std::vector<pupsnes::TimeMasterT> boundaries;
-    snes.SetFrameReadyCallback([&](const pupsnes::FrameBufferView&) {
-      boundaries.push_back(snes.GetPpu().GetCursor().local_time);
-    });
+    snes.SetFrameReadyCallback(
+        [&](const pupsnes::FrameBufferView&) { boundaries.push_back(snes.GetPpu().GetCursor().local_time); });
     const auto error = pupsnes::tools::DriveMachineToMasterTime(snes, (5U * 262U + 2U) * 1364U);
     INFO(error.value_or(""));
     REQUIRE_FALSE(error.has_value());
@@ -73,4 +72,21 @@ TEST_CASE("Hires ROMs match the full priority, flip, fine scroll and offset patt
       }
     }
   }
+}
+
+TEST_CASE("Both frontend fits preserve display geometry across sample densities", "[unit][ppu][hires]") {
+  using pupsnes::sppu::FitDisplay;
+  for (auto width : {256U, 512U}) {
+    for (auto height : {224U, 448U}) {
+      const auto fit = FitDisplay(width, height, 1024.0F, 672.0F, false);
+      REQUIRE(fit.width == 768.0F);
+      REQUIRE(fit.height == 672.0F);
+      const auto small = FitDisplay(width, height, 128.0F, 200.0F, true);
+      REQUIRE(small.width == 128.0F);
+      REQUIRE(small.height == 112.0F);
+    }
+  }
+  const auto overscan = FitDisplay(512U, 478U, 900.0F, 600.0F, true);
+  REQUIRE(overscan.width == 512.0F);
+  REQUIRE(overscan.height == 478.0F);
 }

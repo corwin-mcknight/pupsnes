@@ -134,6 +134,9 @@ void DrawDisplaySection(Ppu& ppu) {
   ImGui::TableSetupColumn("Value");
 
   TableRowText("BG mode", BgModeLabel(ppu.GetBgMode()));
+  TableRowText("Scan", ppu.IsInterlaced() ? "Interlaced" : "Progressive");
+  const auto view = ppu.BuildFrontView();
+  TableRowFmt("Completed image", "%u x %u", static_cast<unsigned>(view.width), static_cast<unsigned>(view.height));
   TableRowText("BG3 priority (Mode 1)", ppu.GetBg3Priority() ? "yes" : "no");
   TableRowText("Forced blank", ppu.IsForcedBlank() ? "yes" : "no");
   TableRowFmt("Brightness", "%u / 15", static_cast<unsigned>(ppu.GetBrightness()));
@@ -171,7 +174,9 @@ void DrawBackgroundsSection(const Ppu& ppu) {
     ImGui::TableSetColumnIndex(0);
     ImGui::Text("BG%u", static_cast<unsigned>(bg + 1U));
     ImGui::TableSetColumnIndex(1);
-    ImGui::TextUnformatted(ppu.GetBgTile16x16(bg) ? "16x16" : "8x8");
+    const bool tall = ppu.GetBgTile16x16(bg);
+    const bool wide = ppu.IsHires() ? bg < 2U : tall;
+    ImGui::Text("%ux%u", wide ? 16U : 8U, tall ? 16U : 8U);
     ImGui::TableSetColumnIndex(2);
     ImGui::TextUnformatted(BgLayoutLabel(ppu.GetBgTilemapLayout(bg)));
     ImGui::TableSetColumnIndex(3);
@@ -317,7 +322,7 @@ void DrawCgramPaletteSection(const Ppu& ppu) {
 }
 
 // GL texture carrying the last uploaded PPU front buffer. Lazily created,
-// resized when the PPU switches between 224 and 239 rows, and reused for
+// resized when the PPU changes resolution, and reused for
 // the lifetime of the app (the GL context reclaims it at shutdown).
 struct PreviewTexture {
   GLuint id = 0;
@@ -336,7 +341,6 @@ PreviewTexture& GetOverlayTexture() {
 }
 
 using sppu::Bgr555ToRgba8;
-using sppu::Expand5To8;
 using sppu::kMaxLogicalPixels;
 
 // CPU-side conversion buffer: BGR555 -> RGBA8. Sized for the max logical
@@ -436,10 +440,7 @@ void UploadBackOverlayToTexture(const Ppu& ppu) {
         continue;
       }
       const uint16_t sample = wide && x_logical % 2U == 0U ? ppu.GetEvenBuffer()[idx] : back[idx];
-      const uint32_t r = Expand5To8(static_cast<uint32_t>(sample) & 0x1FU);
-      const uint32_t g = Expand5To8((static_cast<uint32_t>(sample) >> 5U) & 0x1FU);
-      const uint32_t b = Expand5To8((static_cast<uint32_t>(sample) >> 10U) & 0x1FU);
-      dst_row[x_logical] = r | (g << 8U) | (b << 16U) | (0xFFU << 24U);
+      dst_row[x_logical] = Bgr555ToRgba8(sample);
     }
   }
 
@@ -494,17 +495,11 @@ void DrawFittedFramebuffer(const Ppu& ppu, bool show_in_progress) {
   }
 
   // Fit aspect within the available rect (both H and V), then center.
-  const float aspect = sppu::DisplayAspect(view.height);
   const ImVec2 avail = ImGui::GetContentRegionAvail();
   if (avail.x <= 0.0F || avail.y <= 0.0F) {
     return;
   }
-  float w = avail.x;
-  float h = w / aspect;
-  if (h > avail.y) {
-    h = avail.y;
-    w = h * aspect;
-  }
+  const auto [w, h] = sppu::FitDisplay(view.width, view.height, avail.x, avail.y, false);
   const ImVec2 origin = ImGui::GetCursorPos();
   ImGui::SetCursorPos(ImVec2(origin.x + (avail.x - w) * 0.5F, origin.y + (avail.y - h) * 0.5F));
 

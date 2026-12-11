@@ -765,7 +765,12 @@ constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode4 = {{
 
 constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode5 = {{{4U, 0U}, {2U, 0U}, {}, {}}};
 constexpr std::array<Slot, 6> kOrderMode6 = {{
-    {true, 0U, 3U}, {false, 0U, 1U}, {true, 0U, 2U}, {true, 0U, 1U}, {false, 0U, 0U}, {true, 0U, 0U},
+    {true, 0U, 3U},
+    {false, 0U, 1U},
+    {true, 0U, 2U},
+    {true, 0U, 1U},
+    {false, 0U, 0U},
+    {true, 0U, 0U},
 }};
 constexpr PriorityPlan kPlanMode5 = BuildPriorityPlan(kOrderMode234, kFormatsMode5);
 constexpr PriorityPlan kPlanMode6 = BuildPriorityPlan(kOrderMode6, kFormatsMode5);
@@ -1085,10 +1090,10 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
 
     // OBJ and windows advance once per dot. Hires BGs supply two distinct
     // samples, TS first and TM second, regardless of the color math enable.
-    const ResolvedScreens screens = hires
-        ? ResolvedScreens{ResolveScreenPixels(2U * screen_x + 1U, screen_y, obj_px, main_mask, 0U).main,
-                          ResolveScreenPixels(2U * screen_x, screen_y, obj_px, 0U, sub_mask).sub}
-        : ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
+    const ResolvedScreens screens =
+        hires ? ResolvedScreens{ResolveScreenPixels(2U * screen_x + 1U, screen_y, obj_px, main_mask, 0U).main,
+                                ResolveScreenPixels(2U * screen_x, screen_y, obj_px, 0U, sub_mask).sub}
+              : ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
     color = BrightnessScale(composed, brightness_now);
@@ -1100,8 +1105,9 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
       if (screen_x != 0U) {
         ResolvedPixel operand = previous_main_;
         operand.layer_id = previous_transparent_ ? 5U : 0U;
-        even = BrightnessScale(ApplyColorMath(screens.sub.bgr, previous_main_.layer_id,
-                                             previous_main_.obj_palette_high, operand, previous_window_), brightness_now);
+        even = BrightnessScale(ApplyColorMath(screens.sub.bgr, previous_main_.layer_id, previous_main_.obj_palette_high,
+                                              operand, previous_window_),
+                               brightness_now);
       }
     }
     previous_main_ = screens.main;

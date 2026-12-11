@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -15,7 +16,22 @@ inline constexpr std::size_t kMaxLogicalPixels = 512U * 478U;
 
 // High resolution doubles sample density within the same display area.
 constexpr uint32_t DisplayLines(uint32_t height) { return height > 239U ? height / 2U : height; }
-constexpr float DisplayAspect(uint32_t height) { return 256.0F / static_cast<float>(DisplayLines(height)); }
+struct DisplaySize {
+  float width;
+  float height;
+};
+
+// Fit in square low-resolution pixels. For integer scaling use a doubled
+// grid whenever either axis has extra samples. A small viewport still fits.
+constexpr DisplaySize FitDisplay(uint32_t width, uint32_t height, float available_w, float available_h,
+                                 bool integer_scale) {
+  const float density = (width == 512U || height > 239U) ? 2.0F : 1.0F;
+  const float w = 256.0F * density;
+  const float h = static_cast<float>(DisplayLines(height)) * density;
+  float scale = std::min(available_w / w, available_h / h);
+  if (integer_scale && scale >= 1.0F) scale = static_cast<float>(static_cast<int>(scale));
+  return {w * scale, h * scale};
+}
 
 // 5-to-8 bit expansion: replicate the high bits into the low bits so the 5-bit
 // value 31 maps to 255, not 248. The low 5 bits of `v5` are used; higher bits
