@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "frontend/console_model_menu.h"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -568,6 +569,7 @@ void DebuggerApp::RenderMenuBar() {
       ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Emulation")) {
+      if (frontend::RenderConsoleModelMenu(snes_)) SaveAppConfig();
       if (ImGui::BeginMenu("Speed")) {
         struct SpeedPreset {
           const char* label;
@@ -784,6 +786,8 @@ void DebuggerApp::LoadAppConfig() {
       }
     } else if (key == "speed_multiplier") {
       if (const auto parsed = frontend::ParseFiniteSetting(value, 0.001F, 10.0F)) ui_state_.speed_multiplier = *parsed;
+    } else if (key == "console_model") {
+      if (const auto parsed = ParseConsoleModel(value)) snes_.SetConsoleModelPending(*parsed);
     } else if (key == "sdsp_mode") {
       if (const auto parsed = frontend::ParseSoundQuality(value)) snes_.SetSdspModePending(*parsed);
     } else if (key == "sdsp_backend") {
@@ -807,6 +811,7 @@ void DebuggerApp::SaveAppConfig() {
     stream << f.key << "=" << (ui_state_.*f.member ? 1 : 0) << "\n";
   }
   stream << "speed_multiplier=" << ui_state_.speed_multiplier << "\n";
+  stream << "console_model=" << GetConsoleModelInfo(snes_.GetConsoleModelPending()).setting << "\n";
   stream << "sdsp_mode=" << static_cast<int>(snes_.GetSdspModePending()) << "\n";
   stream << "sdsp_backend=" << frontend::SdspBackendSetting(snes_.GetSdspBackendPending()) << "\n";
   frontend::WriteAudioSettings(stream, audio_output_.GetSettings());

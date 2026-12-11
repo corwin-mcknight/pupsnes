@@ -103,7 +103,7 @@ MmioReadResult CpuMmio::ReadRegister(uint32_t offset, TimeMasterT current_time) 
       // of the form `BIT $4210 / BPL` see bit 7 high once per frame at VBlank
       // entry and fall back to 0 on the next read until the latch re-arms.
       const bool vblank_nmi = snes_->ppu->QueryAndClearVblankNmiFlag(current_time);
-      uint8_t value = kRdNmiCpuVersion;
+      uint8_t value = GetConsoleModelInfo(snes_->GetConsoleModelLive()).cpu_version;
       if (vblank_nmi) value = static_cast<uint8_t>(value | kRdNmiVblankFlagMask);
       return {value, kRdNmiDrivenMask};
     }

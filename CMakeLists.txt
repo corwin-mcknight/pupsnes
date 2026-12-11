@@ -454,6 +454,7 @@ set(PUPSNES_HEADERS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/debugger/app.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/debugger/panels/panels.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/emulator/app.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/console_model_menu.h
 )
 
 set(PUPSNES_ALL_SOURCES

@@ -130,6 +130,8 @@ Or launch the debugger UI with live CPU / PPU / DMA / memory panels:
 ./build/dev/pupsnes-debugger path/to/game.sfc
 ```
 
+Use **Emulation → Console model** in either app to select a console identity. The choice is saved and takes effect on reset or ROM load. The default **3-chip (2/1/3)** and **1-CHIP (2/1/3)** report the same CPU/PPU version nibbles; **Early 3-chip (1/1/1)** reports the earlier versions. The 3-chip profiles model the brief OBJ fetch disruption from an early `$2100` read; 1-CHIP leaves that fetch alone. See the [hardware version table](https://snes.nesdev.org/wiki/Version_differences) and [forced-blank evidence](docs/forced-blank-evidence.md).
+
 Use **Audio → Audio settings...** in either app to choose an output device, change volume, or adjust buffering. In the debugger, press **Run** to hear sound. Audio plays at 100% emulation speed.
 
 Capture audio without opening a window or sound device:

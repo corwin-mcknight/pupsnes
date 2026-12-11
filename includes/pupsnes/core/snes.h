@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "pupsnes/core/console_model.h"
 #include "pupsnes/core/types.h"
 #include "pupsnes/hw/apu/sdsp.h"
 #include "pupsnes/hw/rom/cart_registry.h"
@@ -157,7 +158,14 @@ class SNES {
   [[nodiscard]] SdspBackend GetSdspBackendLive() const { return sdsp_backend_live_; }
   void SetSdspBackendPending(SdspBackend backend) { sdsp_backend_pending_ = backend; }
 
+  // Console identity, selected on reset rather than switched mid-frame.
+  [[nodiscard]] ConsoleModel GetConsoleModelPending() const { return console_model_pending_; }
+  [[nodiscard]] ConsoleModel GetConsoleModelLive() const { return console_model_live_; }
+  void SetConsoleModelPending(ConsoleModel model) { console_model_pending_ = model; }
+
  private:
+  ConsoleModel console_model_pending_ = ConsoleModel::kThreeChip;
+  ConsoleModel console_model_live_ = ConsoleModel::kThreeChip;
   CartridgeRegistry registry_;
   EmuEventSink* emu_event_sink_ = nullptr;
   SdspMode sdsp_mode_pending_ = SdspMode::kAccurate;
