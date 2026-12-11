@@ -326,12 +326,13 @@ class Ppu : public Device {
   // on the port matching VMAIN bit 7.
   [[nodiscard]] uint16_t TranslateVramAddress(uint16_t raw) const;
   [[nodiscard]] uint16_t VmainIncrementStep() const;
-  void PrefetchVram();
+  [[nodiscard]] bool CpuCanAccessVram(TimeMasterT cycle) const;
+  void PrefetchVram(TimeMasterT cycle);
   void MaybeIncrementVmaddOnPort(bool is_high_port);
   // RDVRAML/H side: same gate as MaybeIncrementVmaddOnPort, but the read port
   // first refreshes the prefetch latch with the word at the *current* vmadd_,
   // then advances vmadd_.
-  void MaybeAdvanceVramReadOnPort(bool is_high_port);
+  void MaybeAdvanceVramReadOnPort(bool is_high_port, TimeMasterT cycle);
 
   // Decoded BGxHOFS / BGxVOFS write through the shared "BG_old" latch.
   void WriteBgScroll(uint8_t bg, uint8_t data, bool is_hofs);
