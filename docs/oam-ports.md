@@ -21,3 +21,19 @@ The console report found high addresses $200 or $202 between selection and fetch
 Run `build/dev/pupsnes_tests '[oam],[obj-timing],[obj-limits]'` and `ctest --test-dir build/dev -j2`. The regressions compare all 544 bytes after batched and single-master-cycle catch-up, distinguish a commit before the position sample from one after it, and exercise HBlank retention, rotation, CPU wrap, latch preservation and both VBlank start lines.
 
 For a dev-build timing check, the unchanged `[obj-limits]~*rotation*` cases took a median 68.04 ms on 61ff184 and 67.48 ms with this change. Each binary ran once to warm up and 13 more times in alternating order on the same Mac. These process wall times include test setup and ordinary uploads. The ranges overlap, so this establishes no measurable slowdown in that workload. It does not isolate heavy active-port traffic.
+
+## Interaction with OBJ interlace
+
+Run `build/ci/pupsnes_tests '[oam][obj-interlace]'` for the combined model.
+On line zero, selection visits Y=252 and Y=254, but only the latter enters
+reverse fetch for an 8×8 OBJ. The tests check the retained index on an empty
+line and the [alternating source rows](obj-interlace.md) in both fields.
+A second case blanks the first setup slot, reads through the CPU address,
+then commits X/Y before or after the resumed position sample. Batched and
+single-cycle replay must agree on the next port read and both rendered rows.
+
+These checks pin emulator behavior. [#13](https://github.com/corwin-mcknight/pupsnes/issues/13)
+tracks the port measurements above. [#27](https://github.com/corwin-mcknight/pupsnes/issues/27),
+[#28](https://github.com/corwin-mcknight/pupsnes/issues/28) and
+[#29](https://github.com/corwin-mcknight/pupsnes/issues/29) track early INIDISP
+sampling, recovery after forced blank and model-specific fetch gating.

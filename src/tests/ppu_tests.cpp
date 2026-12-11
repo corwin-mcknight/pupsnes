@@ -5374,3 +5374,69 @@ TEST_CASE("OAM scan wraps from the line's rotated start despite address writes",
   REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(40, 2)).data == 31U);
   REQUIRE(f.snes.GetPpu().GetOamByteAddr() == 13U);
 }
+
+TEST_CASE("Interlaced OAM scan visits wrapped sprites that reverse fetch excludes", "[unit][ppu][oam][obj-interlace]") {
+  ObjLimitFixture f;
+  WriteObjRowMarkers(f);
+  f.Sprite(8, 16, false, 0, 0, 254);
+  f.Sprite(44, 64, false, 0, 0, 254);
+  f.Sprite(76, 96, false, 0, 0, 252);  // Distance four is outside either field.
+  f.Write(sppu::regs::kSetini, 2U);
+  f.Start();
+  // Skip the upload field. The odd NTSC field has one short line.
+  TimeMasterT start = 262U * 1364U;
+  for (uint32_t field : {1U, 0U}) {
+    CAPTURE(field);
+    auto read = [&](uint32_t line, uint32_t dot) {
+      return BusRead(f.snes, sppu::regs::kRdOam, start + ObjDotTime(line, dot)).data;
+    };
+    REQUIRE(read(0, 152) == 96U);
+    REQUIRE(read(0, 153) == 252U);
+    REQUIRE(read(0, 270) == 64U);
+    REQUIRE(read(0, 271) == 254U);
+    REQUIRE(read(0, 272) == 16U);
+    REQUIRE(read(0, 273) == 254U);
+    // Line two is empty. The last fetch of line one still drives the port.
+    REQUIRE(read(2, 300) == 16U);
+    REQUIRE(read(2, 301) == 254U);
+    start += 262U * 1364U - field * 4U;
+    f.snes.GetPpu().CatchUpTo(start);
+    CheckObjRow(f, 16, 0, 4U + field);
+    CheckObjRow(f, 64, 1, 6U + field);
+    REQUIRE(f.Pixel(96, 0) == 0U);
+    REQUIRE(f.Pixel(16, 2) == 0U);
+  }
+}
+
+TEST_CASE("Interlaced OAM fetch resumes after blank and replays XY commits around position setup",
+          "[unit][ppu][oam][obj-interlace]") {
+  for (bool sliced : {false, true}) {
+    for (uint32_t commit : {272U, 273U}) {
+      CAPTURE(sliced, commit);
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      f.Sprite(0, 120, false, 0, 0, 90);
+      f.Sprite(8, 16);
+      f.Sprite(44, 64, false, 0, 0, 38);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.Start();
+      f.now = ObjDotTime(40, 270);
+      f.Write(sppu::regs::kInidisp, 0x8FU);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 120U);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 90U);
+      // Blank skipped the first setup slot. The next slot still targets 44.
+      f.now = ObjDotTime(40, 271);
+      f.Write(sppu::regs::kInidisp, 0x0FU);
+      f.Write(sppu::regs::kOamData, 88);
+      BusWrite(f.snes, sppu::regs::kOamData, 40, ObjDotTime(40, commit));
+      if (sliced) {
+        for (auto t = f.now; t < ObjDotTime(40, 274); ++t) f.snes.GetPpu().CatchUpTo(t);
+      }
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(40, 274)).data == 16U);
+      f.Render();
+      CheckObjRow(f, 16, 40, 0);
+      CheckObjRow(f, commit == 272U ? 88U : 64U, 40, commit == 272U ? 0U : 4U);
+      CheckObjRow(f, 88, 41, 2);
+    }
+  }
+}

@@ -58,3 +58,5 @@ For this exploratory comparison, advance to the next SPC instruction boundary at
 With matched startup, 15 seconds of standalone playback matched exactly for F-Zero, Chrono Trigger and A Link to the Past (8 s), Super Mario World and Super Metroid (11 s), Earthbound and Final Fantasy III USA (16 s). Snapshots from Secret of Mana (8 s), Mega Man X, Contra III and Super Castlevania IV (11 s) yielded silence in both players and were excluded from the positive comparisons. Portable snapshots lose active voice state, instruction timing and subsequent main CPU commands. These probes are separate from the repeatable WAV checks above and do not establish equivalence to uninterrupted ROM playback.
 
 No playback failure survived the controlled comparisons. No production change or defect-specific synthetic test was warranted. Gameplay-triggered effects, longer sequences, other backends and physical console fidelity remain unverified.
+
+[#34](https://github.com/corwin-mcknight/pupsnes/issues/34) tracks a repeatable input sequence and a no-input control for measuring gameplay effects over music during continuous ROM playback.

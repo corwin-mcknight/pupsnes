@@ -39,3 +39,8 @@ They do not constitute a console capture.
 `61ff184` and 196.79 ms with the change. Each executable had one warmup
 and 12 timed runs, alternating order. The difference is within run-to-run
 variation. These wall times include process startup and fixture setup.
+
+Keep [#17](https://github.com/corwin-mcknight/pupsnes/issues/17) open for
+independent checks of the mode 6/7 diagnostic and SETINI sampling edges.
+The [combined OAM tests](oam-ports.md#interaction-with-obj-interlace) also
+check which wrapped sprites drive the port during each field.
