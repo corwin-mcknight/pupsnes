@@ -3213,8 +3213,37 @@ TEST_CASE("Mode 0 priority: BG1 prio-0 wins over BG2 prio-0", "[unit][ppu]") {
   REQUIRE(view.pixels[0U * view.stride + 0U] == 0x001FU);  // BG1 red wins
 }
 
-TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
-  // Modes 5/6 do not yet have renderers, regardless of the BG configuration.
+TEST_CASE("Hires CGRAM replay retains the main sample of the completed dot", "[unit][ppu][hires][cgram]") {
+  for (uint8_t mode : {uint8_t{5}, uint8_t{6}}) {
+    CAPTURE(mode);
+    SNES snes;
+    TimeMasterT now = 1;
+    BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
+    uint8_t pixels[64];
+    for (unsigned i = 0; i < 64; ++i) pixels[i] = (i & 1U) ? 2U : 1U;
+    WriteTile4bpp(snes, 0x1000U, 0, pixels, now);
+    WriteCgramWord(snes, 1, 0x1234, now);
+    WriteCgramWord(snes, 2, 0x3584, now);
+    BusWrite(snes, sppu::regs::kBgmode, mode, now++);
+    BusWrite(snes, sppu::regs::kBg12Nba, 1, now++);
+    BusWrite(snes, sppu::regs::kTm, 1, now++);
+    BusWrite(snes, sppu::regs::kTs, 1, now++);
+    BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+
+    // After one visible dot, TS used index 1 and TM used index 2.
+    constexpr TimeMasterT after_dot = sppu::regs::kNormalLineCycles + 4U * (sppu::regs::kVisibleHStart + 1U);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot).data == 0x84);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot + 1).data == 0xB5);
+    REQUIRE(snes.GetPpu().GetCgadd() == 8);
+    snes.GetPpu().CatchUpTo(kFrameEndNtsc);
+    const auto view = snes.GetPpu().BuildFrontView();
+    REQUIRE(view.pixels[0] == 0x1234);
+    REQUIRE(view.pixels[1] == 0x3584);
+  }
+}
+
+TEST_CASE("Mode 5 with only TM enabled alternates backdrop and BG1", "[unit][ppu][hires]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
@@ -3230,7 +3259,7 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
   BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
-  // BGMODE = 5 (hires mode, not yet implemented).
+  // BGMODE = 5, 16x8 tiles.
   BusWrite(snes, sppu::regs::kBgmode, 0x05U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
@@ -3243,8 +3272,12 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   ppu.CatchUpTo(kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
 
-  REQUIRE(view.pixels[0U * view.stride + 0U] == 0x03E0U);
-  REQUIRE(view.pixels[100U * view.stride + 100U] == 0x03E0U);
+  REQUIRE(view.width == 512U);
+  REQUIRE(view.pixels[0] == 0x03E0U);
+  REQUIRE(view.pixels[1] == 0x001FU);
+  REQUIRE(view.pixels[2] == 0x03E0U);
+  REQUIRE(view.pixels[7] == 0x001FU);
+  REQUIRE(view.pixels[9] == 0x03E0U);
 }
 
 // ---------------------------------------------------------------------------
@@ -4537,6 +4570,87 @@ TEST_CASE("Mode 7 HDMA leaves a static frame unchanged after ten seconds", "[int
   }
 }
 
+TEST_CASE("OAM rotation ROM parks all byte phases and identifies each winning OBJ", "[integration][ppu][oam]") {
+  std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / "ppu_oam_rotation.sfc", std::ios::binary);
+  REQUIRE(input.good());
+  const std::vector<uint8_t> rom{std::istreambuf_iterator<char>(input), {}};
+  REQUIRE(rom.size() == 32768U);
+  REQUIRE(rom[0x7FD7] == 5U);
+  uint16_t sum = 0;
+  for (auto byte : rom) sum += byte;
+  REQUIRE((rom[0x7FDE] | (rom[0x7FDF] << 8)) == sum);
+  REQUIRE((rom[0x7FDC] | (rom[0x7FDD] << 8)) == (sum ^ 0xFFFF));
+
+  SNES snes;
+  REQUIRE(snes.LoadRom(rom).ok);
+  snes.Reset();
+  auto& ppu = snes.GetPpu();
+  constexpr TimeMasterT frame = 262U * 1364U;
+  bool started = false;
+  unsigned fields = 0;
+  for (unsigned n = 1; n <= 72 && fields < 65; ++n) {
+    REQUIRE_FALSE(tools::DriveMachineToMasterTime(snes, n * frame + 100U * 1364U).has_value());
+    (void)BusRead(snes, sppu::regs::kStat77, snes.GetMasterTime());
+    if (!started && ppu.GetCgram()[0] != 0x1084U) continue;
+    started = true;
+    CAPTURE(n, fields);
+    const unsigned phase = (fields / 8) % 8;
+    REQUIRE(ppu.GetOamByteAddrReload() == 68);
+    REQUIRE(ppu.GetOamByteAddr() == 68 + phase % 4);
+    REQUIRE(ppu.GetOamPriorityRotation() == (phase >= 4));
+
+    // The front buffer is the previous field, including across case boundaries.
+    ++fields;
+    if (fields == 1) continue;
+    const unsigned previous = (fields - 2) / 8;
+    const auto view = ppu.BuildFrontView();
+    REQUIRE(view.width == 256);
+    REQUIRE(view.height == 224);
+    const unsigned backdrop = 0x1084 + ((previous & 4) ? 12 : 0) + ((previous & 2) ? 384 : 0) +
+                              ((previous & 1) ? 12288 : 0);
+    for (unsigned y = 62; y <= 71; ++y) {
+      const unsigned winner = previous < 4 ? 0 : previous == 7 ? 17 + y : 17;
+      for (unsigned x = 123; x <= 132; ++x) {
+        CAPTURE(previous, x, y);
+        unsigned expected = backdrop;
+        if (y >= 63 && y <= 70 && x >= 124 && x <= 131) {
+          expected = ((128 + winner) & (128U >> (x - 124))) ? 0x7FFF : 0;
+        }
+        REQUIRE(view.pixels[y * view.stride + x] == expected);
+      }
+    }
+  }
+  REQUIRE(fields == 65);
+
+  // Read back VRAM and both OAM tables only after the last measurement.
+  // Check even the IDs that never win under this model.
+  REQUIRE(ppu.GetObjSizeSelect() == 0);
+  REQUIRE(ppu.GetObjRegion0Word() == 0);
+  auto now = snes.GetMasterTime();
+  BusWrite(snes, sppu::regs::kInidisp, 0x80, now++);
+  BusWrite(snes, sppu::regs::kVmAddL, 0, now++);
+  BusWrite(snes, sppu::regs::kVmAddH, 0, now++);
+  (void)BusRead(snes, sppu::regs::kRdVramH, now++);  // Prime the read pipeline.
+  for (unsigned id = 0; id < 128; ++id) {
+    for (unsigned word = 0; word < 16; ++word) {
+      CAPTURE(id, word);
+      REQUIRE(BusRead(snes, sppu::regs::kRdVramL, now++).data == (word < 8 ? 127 - id : 0));
+      REQUIRE(BusRead(snes, sppu::regs::kRdVramH, now++).data == (word < 8 ? 128 + id : 0));
+    }
+  }
+
+  BusWrite(snes, sppu::regs::kOamAddL, 0, now++);
+  BusWrite(snes, sppu::regs::kOamAddH, 0, now++);
+  for (unsigned i = 0; i < 128; ++i) {
+    CAPTURE(i);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 124);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 63);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == i);
+    REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 0);
+  }
+  for (unsigned i = 0; i < 32; ++i) REQUIRE(BusRead(snes, sppu::regs::kRdOam, now++).data == 0);
+}
+
 TEST_CASE("Mosaic ROM repeats each 4x4 source block across the framebuffer", "[integration][ppu][mosaic]") {
   std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / "ppu_mosaic.sfc", std::ios::binary);
   REQUIRE(input.good());
@@ -5290,12 +5404,14 @@ TEST_CASE("OBJ wrap uses eight-bit Y before field expansion independently of scr
     // Setup finishes after the initial line zero. Observe the next two fields.
     for (uint32_t frame : {2U, 3U}) {
       CAPTURE(mode, frame);
-      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc);
+      const bool woven = (mode & 1U) != 0U;
+      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc + (woven && frame == 3U ? 1364U : 0U));
       const bool interlace = (mode & 2U) != 0U;
       const auto first = interlace ? (frame == 2U ? 5U : 4U) : 2U;
-      CheckObjRow(f, 0, 0, first);
-      CheckObjRow(f, 8, 0, 7U - first);
-      REQUIRE(f.Pixel(0, interlace ? 2U : 6U) == 0U);
+      const uint32_t row = woven && frame == 2U ? 1U : 0U;
+      CheckObjRow(f, 0, row, first);
+      CheckObjRow(f, 8, row, 7U - first);
+      REQUIRE(f.Pixel(0, (interlace ? 2U : 6U) * (woven ? 2U : 1U) + row) == 0U);
     }
   }
 }
@@ -5606,6 +5722,67 @@ TEST_CASE("OBJ pipeline catch-up partitioning preserves fetched output and statu
   sliced->Render();
   for (uint32_t y = 0; y < 224U; ++y) {
     for (uint32_t x = 0; x < 256U; ++x) REQUIRE(whole->Pixel(x, y) == sliced->Pixel(x, y));
+  }
+}
+
+TEST_CASE("Interlace weaves successive low-resolution fields and exits without stale rows", "[unit][ppu][hires]") {
+  SNES snes;
+  snes.Reset();
+  auto& ppu = snes.GetPpu();
+  TimeMasterT now = 0;
+  constexpr TimeMasterT kPeriod = 262U * 1364U;
+  BusWrite(snes, sppu::regs::kInidisp, 15U, now++);
+  BusWrite(snes, sppu::regs::kSetini, 5U, now++);
+  WriteCgramWord(snes, 0, 31U, now);
+  ppu.CatchUpTo(kPeriod);
+  REQUIRE(ppu.BuildFrontView().height == 239U);
+  const auto second = 2U * kPeriod;
+  ppu.CatchUpTo(second);
+  auto view = ppu.BuildFrontView();
+  REQUIRE(view.height == 478U);
+  REQUIRE(view.width == 256U);
+  REQUIRE(view.pixels[0] == 31U);
+  REQUIRE(view.pixels[477U * view.stride + 255U] == 31U);
+  now = second;
+  WriteCgramWord(snes, 0, 992U, now);
+  const auto third = second + 263U * 1364U;
+  REQUIRE(ppu.ProjectHvAt(third - 4U).v == 262U);
+  ppu.CatchUpTo(third);
+  view = ppu.BuildFrontView();
+  REQUIRE(view.pixels[0] == 992U);
+  REQUIRE(view.pixels[view.stride] == 31U);
+  BusWrite(snes, sppu::regs::kSetini, 0U, third);
+  ppu.CatchUpTo(third + kPeriod);
+  REQUIRE_FALSE(ppu.IsInterlaced());
+  ppu.CatchUpTo(third + 2U * kPeriod);
+  REQUIRE(ppu.BuildFrontView().height == 224U);
+}
+
+TEST_CASE("Hires OBJ covers two samples per dot and ranks against both BG priorities", "[unit][ppu][hires]") {
+  for (uint8_t mode : {uint8_t{5}, uint8_t{6}}) {
+    ObjLimitFixture f;
+    f.Write(sppu::regs::kBgmode, mode);
+    f.Write(sppu::regs::kTm, 0x11U);
+    f.Write(sppu::regs::kTs, 0x11U);
+    f.Write(sppu::regs::kBg1Sc, 0x40U);
+    WriteCgramWord(f.snes, 1U, 31U, f.now);
+    WriteCgramWord(f.snes, 2U, 31U, f.now);
+    // The fixture's adjacent OBJ characters are solid indices 1 and 2.
+    // Use the same characters for BG1, with a distinct palette.
+    for (uint8_t i = 0; i < 8U; ++i) {
+      f.Sprite(i, i * 8, false, 0, static_cast<uint8_t>((i % 4U) << 4U));
+      WriteVramWord(f.snes, static_cast<uint16_t>(0x4000U + 5U * 32U + i), i < 4U ? 0U : 0x2000U, f.now);
+    }
+    f.Start();
+    f.Render();
+    const auto view = f.snes.GetPpu().BuildFrontView();
+    REQUIRE(view.width == 512U);
+    for (uint32_t x = 0; x < 128U; ++x) {
+      CAPTURE(mode, x);
+      const auto priority = x / 16U % 4U;
+      const bool obj_wins = priority >= (x < 64U ? 1U : 3U);
+      REQUIRE(f.Pixel(x) == (obj_wins ? 1U : 31U));
+    }
   }
 }
 

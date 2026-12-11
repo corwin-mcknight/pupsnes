@@ -27,7 +27,7 @@
 #include "pupsnes/hw/rom/rom_format.h"
 #include "pupsnes/hw/sppu/pixel_format.h"
 #include "pupsnes/hw/sppu/ppu.h"
-#include "pupsnes/tools/trace_runner.h"  // for kMasterCyclesPerFrame
+#include "pupsnes/tools/trace_runner.h"
 
 namespace {
 
@@ -217,12 +217,16 @@ int main(int argc, char** argv) {
   snes.Reset();
 
   const pupsnes::TimeMasterT start_master = snes.GetMasterTime();
-  const pupsnes::TimeMasterT cap =
-      start_master + static_cast<pupsnes::TimeMasterT>(frames) * pupsnes::tools::kMasterCyclesPerFrame;
-
-  if (auto err = pupsnes::tools::DriveMachineToMasterTime(snes, cap)) {
-    std::cerr << "pupsnes-screenshot: " << *err << "\n";
-    return 1;
+  // The next field can gain a line or lose four clocks. Accumulate from
+  // the scheduled boundary rather than any CPU instruction overshoot.
+  auto cap = start_master;
+  for (uint64_t i = 0; i < frames; ++i) {
+    const auto& ppu = snes.GetPpu();
+    cap += pupsnes::Ppu::FieldPeriod(ppu.GetField(), ppu.IsInterlaced());
+    if (auto err = pupsnes::tools::DriveMachineToMasterTime(snes, cap)) {
+      std::cerr << "pupsnes-screenshot: " << *err << "\n";
+      return 1;
+    }
   }
 
   const pupsnes::FrameBufferView view = snes.GetPpu().BuildFrontView();

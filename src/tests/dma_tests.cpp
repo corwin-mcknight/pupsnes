@@ -1011,3 +1011,17 @@ TEST_CASE("Repeating HDMA writes leave the last visible pixels of the preceding 
     REQUIRE(pixels[first_row + sppu::regs::kFrameBufferWidth + x] == 0);
   }
 }
+
+TEST_CASE("HDMA init stays on dot six through interlaced field pairs", "[unit][dma][hdma][hires]") {
+  SNES snes;
+  snes.Reset();
+  BusWrite(snes, 0x2133U, 1U, 0U);
+  TimeMasterT base = 0;
+  for (const auto lines : {262U, 262U, 263U, 262U, 263U}) {
+    base += lines * 1364U;
+    RunToTime(snes, base + 24U);
+    REQUIRE(snes.GetDma().GetHdmaFrameBaseTime() == base);
+    REQUIRE(snes.GetPpu().GetDotV() == 0U);
+    REQUIRE(snes.GetPpu().GetDotH() == 6U);
+  }
+}

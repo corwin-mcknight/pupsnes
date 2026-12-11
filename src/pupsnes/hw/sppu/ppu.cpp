@@ -109,6 +109,7 @@ void Ppu::Reset() {
   brightness_ = 0;
   inidisp_window_open_ = false;
   inidisp_window_glitch_ = 0;
+  requested_interlace_ = interlace_ = front_interlace_ = false;
   obj_interlace_ = false;
   overscan_ = false;
 
@@ -216,6 +217,7 @@ void Ppu::Reset() {
   vram_->fill(0);
   oam_->fill(0);
   cgram_->fill(0);
+  front_hires_ = back_hires_ = false;
   front_buffer_->fill(0);
   back_buffer_->fill(0);
   drawn_mask_->fill(0);
@@ -242,7 +244,7 @@ void Ppu::CatchUpTo(TimeMasterT target) {
     return;  // idempotent
   }
   while (local_time_ < target) {
-    const TimeMasterDeltaT dot_cost = DotCost(h_, v_, field_);
+    const TimeMasterDeltaT dot_cost = DotCost(h_, v_, field_ && !interlace_);
     const TimeMasterDeltaT remaining_dot = dot_cost - partial_dot_cycles_;
     const TimeMasterDeltaT available = target - local_time_;
 
@@ -291,6 +293,12 @@ void Ppu::CatchUpTo(TimeMasterT target) {
       // clear drawn mask for the new frame.
       OnEndOfFrame();
       field_ = !field_;
+      // Latch the next field as a unit so the scheduled frame and VBlank
+      // fences agree with the counter and the completed image.
+      if (interlace_ != requested_interlace_) {
+        interlace_ = requested_interlace_;
+        snes_->GetCpuMmio().OnFieldTimingChange(local_time_);
+      }
       drawn_mask_->fill(0);
     }
   }
@@ -300,6 +308,7 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
   uint32_t h = h_;
   uint32_t v = v_;
   bool field = field_;
+  bool interlace = interlace_;
   // Anchor at the in-progress dot's start cycle, mirroring CatchUpTo.
   TimeMasterT dot_start = local_time_ - static_cast<TimeMasterT>(partial_dot_cycles_);
   // Finish the current line dot by dot, then skip whole lines, then walk the
@@ -308,19 +317,20 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
     if (h == 0) {
       // At a line boundary: skip whole lines while `t` lies past them.
       while (true) {
-        const auto line_cycles = static_cast<TimeMasterT>(LineCycles(v, field));
+        const auto line_cycles = static_cast<TimeMasterT>(LineCycles(v, field && !interlace));
         if (t < dot_start + line_cycles) {
           break;
         }
         dot_start += line_cycles;
         ++v;
-        if (v >= sppu::regs::kLinesPerFrameNtsc) {
+        if (v >= FieldLines(field, interlace)) {
           v = 0;
           field = !field;  // Matches the frame-wrap toggle in CatchUpTo.
+          interlace = requested_interlace_;
         }
       }
     }
-    const auto dot_cycles = static_cast<TimeMasterT>(DotCost(h, v, field));
+    const auto dot_cycles = static_cast<TimeMasterT>(DotCost(h, v, field && !interlace));
     if (t < dot_start + dot_cycles) {
       break;
     }
@@ -329,9 +339,10 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
     if (h >= sppu::regs::kDotsPerLine) {
       h = 0;
       ++v;
-      if (v >= sppu::regs::kLinesPerFrameNtsc) {
+      if (v >= FieldLines(field, interlace)) {
         v = 0;
         field = !field;
+        interlace = requested_interlace_;
       }
     }
   }
@@ -359,14 +370,7 @@ bool Ppu::PeekNmiLine() const {
 
 void Ppu::OnVblankNmiBoundarySignal(TimeMasterT master_time) {
   snes_->joypad->OnVblankStart(master_time);
-  // One frame period between consecutive /NMI falling edges. Frame length is
-  // kLinesPerFrameNtsc × kNormalLineCycles master cycles, minus 4 when the
-  // short line at V=240 with field_==true lies within that frame. At boundary
-  // firing, field_ is the current frame's field (it toggles at V=0 of the
-  // next frame, AFTER V=240), so the short-line saving applies regardless of
-  // whether the threshold is V=225 (V=240 still ahead in the same frame) or
-  // V=240 (the boundary IS the short line's start).
-  //
+  // The interval to the next falling edge includes this field’s blanking.
   // Only the falling edge needs a fence. The rising edge doesn't latch
   // anything new — the CPU's NMI flip-flop was already set on the falling
   // edge and persists until interrupt acknowledge or NMITIMEN.7 clear.
@@ -554,6 +558,9 @@ void Ppu::WriteRegister(uint32_t offset, uint8_t data, TimeMasterT current_time)
 
 FrameBufferView Ppu::BuildFrontView() const {
   const uint32_t logical_height = (force_overscan_draw_ || overscan_) ? 239U : 224U;
+  if (front_hires_ || front_interlace_) {
+    return {display_->data(), front_hires_ ? 512U : 256U, logical_height * (front_interlace_ ? 2U : 1U), 512U};
+  }
   // Point at the first visible pixel (H=22, V=1) of the grid so consumers can
   // treat the view as a logical 256×(224|239) image. The full 341×313 grid
   // stays accessible via GetFrontBuffer() for overlays that need H/V-blank
@@ -613,7 +620,7 @@ void Ppu::AdvanceHv() {
     obj_next_dot_ = 0;
     obj_sync_dot_ = 0;
     for (auto& c : bg_row_cache_) c.key = -1;
-    if (v_ >= sppu::regs::kLinesPerFrameNtsc) {
+    if (v_ >= FieldLines(field_, interlace_)) {
       v_ = 0;
       obj_range_over_ = false;
       obj_time_over_ = false;
@@ -783,6 +790,17 @@ constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode4 = {{
     {0U, 0U},
 }};
 
+constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode5 = {{{4U, 0U}, {2U, 0U}, {}, {}}};
+constexpr std::array<Slot, 6> kOrderMode6 = {{
+    {true, 0U, 3U},
+    {false, 0U, 1U},
+    {true, 0U, 2U},
+    {true, 0U, 1U},
+    {false, 0U, 0U},
+    {true, 0U, 0U},
+}};
+constexpr PriorityPlan kPlanMode5 = BuildPriorityPlan(kOrderMode234, kFormatsMode5);
+constexpr PriorityPlan kPlanMode6 = BuildPriorityPlan(kOrderMode6, kFormatsMode5);
 constexpr PriorityPlan kPlanMode0 = BuildPriorityPlan(kOrderMode0, kFormatsMode0);
 constexpr PriorityPlan kPlanMode1Normal = BuildPriorityPlan(kOrderMode1Normal, kFormatsMode1);
 constexpr PriorityPlan kPlanMode1Bg3High = BuildPriorityPlan(kOrderMode1Bg3High, kFormatsMode1);
@@ -895,6 +913,10 @@ Ppu::ResolvedScreens Ppu::ResolveScreenPixels(uint32_t screen_x, uint32_t screen
     plan = &kPlanMode3;
   } else if (bg_mode_ == 4U) {
     plan = &kPlanMode4;
+  } else if (bg_mode_ == 5U) {
+    plan = &kPlanMode5;
+  } else if (bg_mode_ == 6U) {
+    plan = &kPlanMode6;
   } else if (bg_mode_ == 7U) {
     return ResolveMode7Screens(screen_x, screen_y, obj_px, main_mask, sub_mask);
   } else {
@@ -1069,6 +1091,9 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
   cgram_previous_address_ = cgram_render_address_;
   if (h == 0U) cgram_render_address_ = 0;
   uint16_t color = 0;
+  uint16_t even = 0;
+  const bool hires = IsHires();
+  if (in_visible_h && in_visible_v && hires) back_hires_ = true;
   if (in_visible_h && in_visible_v && !blank_now) {
     const uint32_t screen_x = h - sppu::regs::kVisibleHStart;
     const uint32_t screen_y = v - sppu::regs::kVisibleVStartNtsc;
@@ -1084,7 +1109,7 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     // Direct color can expose the sub-screen lookup even with math off.
     const bool use_sub = (cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U;
     const uint8_t sub_mask =
-        use_sub || direct
+        hires || use_sub || direct
             ? sub_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & sub_window_layers_))
             : 0U;
 
@@ -1096,7 +1121,12 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
       obj_px = {static_cast<uint8_t>(pixel), pixel == 0U, static_cast<uint8_t>(pixel >> 8U)};
     }
 
-    const ResolvedScreens screens = ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
+    // OBJ and windows advance once per dot. Hires BGs supply two distinct
+    // samples, TS first and TM second, regardless of the color math enable.
+    const ResolvedScreens screens =
+        hires ? ResolvedScreens{ResolveScreenPixels(2U * screen_x + 1U, screen_y, obj_px, main_mask, 0U).main,
+                                ResolveScreenPixels(2U * screen_x, screen_y, obj_px, 0U, sub_mask).sub}
+              : ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
     // The DAC looks up sub then main. Direct-color BG1 bypasses CGRAM.
     if (!direct || screens.main.layer_id != 0U) {
       cgram_render_address_ = screens.main.palette_index;
@@ -1106,9 +1136,32 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
     color = BrightnessScale(composed, brightness_now);
+    even = color;
+    if (hires) {
+      // The DAC applies the preceding main pixel's math controls to TS.
+      // At the left edge pass through TS without a prior math operation.
+      even = BrightnessScale(screens.sub.bgr, brightness_now);
+      if (screen_x != 0U) {
+        ResolvedPixel operand = previous_main_;
+        operand.layer_id = previous_transparent_ ? 5U : 0U;
+        even = BrightnessScale(ApplyColorMath(screens.sub.bgr, previous_main_.layer_id, previous_main_.obj_palette_high,
+                                              operand, previous_window_),
+                               brightness_now);
+      }
+    }
+    previous_main_ = screens.main;
+    previous_window_ = (window_mask & sppu::regs::kColorWindowMask) != 0U;
+    previous_transparent_ = screens.sub.layer_id == 5U;
   }
   // Outside the visible window and under forced-blank, the PPU drives black.
-  (*back_buffer_)[static_cast<std::size_t>(v) * sppu::regs::kFrameBufferWidth + h] = color;
+  const auto index = FramebufferIndexFor(h, v);
+  (*back_buffer_)[index] = color;
+  (*even_buffer_)[index] = even;
+  if (blank_now) {
+    previous_main_ = {};
+    previous_window_ = false;
+    previous_transparent_ = true;
+  }
 
   // The early-read window lasts one dot; every later pixel uses the register.
   inidisp_window_open_ = false;
@@ -1116,6 +1169,29 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
 
 void Ppu::OnEndOfFrame() {
   std::swap(front_buffer_, back_buffer_);
+  const bool seed_other_field = !front_interlace_ || front_hires_ != back_hires_;
+  front_interlace_ = interlace_;
+  front_hires_ = back_hires_;
+  back_hires_ = false;
+  if (front_hires_ || front_interlace_) {
+    for (uint32_t y = 0; y < 239U; ++y) {
+      const auto src = FramebufferIndexFor(sppu::regs::kVisibleHStart, y + sppu::regs::kVisibleVStartNtsc);
+      const auto row = interlace_ ? 2U * y + static_cast<uint32_t>(field_) : y;
+      auto* dst = display_->data() + row * 512U;
+      if (front_hires_) {
+        for (uint32_t x = 0; x < 256U; ++x) {
+          dst[2U * x] = (*even_buffer_)[src + x];
+          dst[2U * x + 1U] = (*front_buffer_)[src + x];
+        }
+      } else {
+        std::copy_n(front_buffer_->data() + src, 256U, dst);
+      }
+      // Never weave an unrelated previous resolution into the first field.
+      if (interlace_ && seed_other_field) {
+        std::copy_n(dst, front_hires_ ? 512U : 256U, display_->data() + (row ^ 1U) * 512U);
+      }
+    }
+  }
   snes_->FireFrameReady(BuildFrontView());
 }
 
@@ -1260,6 +1336,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       break;
 
     case sppu::regs::kSetini:
+      requested_interlace_ = (data & sppu::regs::kSetiniInterlaceMask) != 0U;
       obj_interlace_ = (data & sppu::regs::kSetiniObjInterlaceMask) != 0U;
       overscan_ = (data & sppu::regs::kSetiniOverscanMask) != 0U;
       m7_extbg_ = (data & sppu::regs::kSetiniExtbgMask) != 0U;
@@ -1314,7 +1391,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       bg_tilemap_word_base_[bg] = static_cast<uint16_t>(static_cast<uint16_t>(data & sppu::regs::kBgScBaseMask) << 8);
       bg_tilemap_layout_[bg] = static_cast<uint8_t>(data & sppu::regs::kBgScLayoutMask);
       bg_row_dirty_[bg] = true;
-      if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
+      if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
         bg_row_dirty_[0] = true;
         bg_row_dirty_[1] = true;
       }
@@ -1515,8 +1592,8 @@ void Ppu::WriteBgScroll(uint8_t bg, uint8_t data, bool is_hofs) {
     bg_vofs_[bg] = static_cast<uint16_t>((high | low) & sppu::regs::kBgScrollMask);
     bg_row_dirty_[bg] = true;
   }
-  // BG3 supplies offsets for both rendered BGs in Modes 2/4.
-  if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
+  // BG3 supplies offsets in Modes 2/4/6.
+  if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
     bg_row_dirty_[0] = true;
     bg_row_dirty_[1] = true;
   }
@@ -1604,7 +1681,7 @@ uint32_t Ppu::MosaicSourceY(uint8_t bg, uint32_t screen_y) const {
 
 uint16_t Ppu::ReadBgTilemapEntry(uint8_t bg, uint32_t x, uint32_t y) const {
   const uint32_t tile_size = bg_tile_16x16_[bg] ? 16U : 8U;
-  const uint32_t tile_x = x / tile_size;
+  const uint32_t tile_x = x / (IsHires() ? (bg == 2U ? 8U : 16U) : tile_size);
   const uint32_t tile_y = y / tile_size;
 
   // BGxSC layout:
@@ -1639,12 +1716,24 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
   if (bg >= sppu::regs::kBgCount) {
     return {0U, 0U, 0U, true, false};
   }
-  screen_x = MosaicSourceX(bg, screen_x);
+  const bool hires = IsHires();
+  if (hires && (mosaic_enabled_ & (1U << bg)) != 0U) {
+    screen_x = 2U * MosaicSourceX(bg, screen_x / 2U);
+  } else if (!hires) {
+    screen_x = MosaicSourceX(bg, screen_x);
+  }
   screen_y = MosaicSourceY(bg, screen_y);
-  uint32_t eff_x = screen_x + bg_hofs_[bg];
+  // Hires fetches use the hardware V counter (first visible line is 1).
+  if (hires) {
+    screen_y += sppu::regs::kVisibleVStartNtsc;
+    if (interlace_) screen_y = 2U * screen_y + static_cast<uint32_t>(field_ && (mosaic_enabled_ & (1U << bg)) == 0U);
+  }
+  uint32_t eff_x = screen_x + (hires ? 2U : 1U) * bg_hofs_[bg];
   uint32_t eff_y = screen_y + bg_vofs_[bg];
-  if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
-    const uint32_t offset_x = screen_x + (bg_hofs_[bg] & 7U);
+  if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
+    // Mode 6 fetches two characters per 8-dot column. BG3 stays in
+    // dots, while its horizontal displacement is in hires samples.
+    const uint32_t offset_x = (hires ? screen_x / 2U : screen_x) + (bg_hofs_[bg] & 7U);
     // The first partially visible 8-pixel column uses ordinary scrolling,
     // even for 16x16 BG tiles. Subsequent columns use BG3's previous column;
     // BG3's fine HOFS and the screen Y do not participate in that lookup.
@@ -1664,7 +1753,10 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
         }
       } else {
         const uint16_t vertical = ReadBgTilemapEntry(2U, lookup_x, bg_vofs_[2] + 8U);
-        if ((horizontal & enable_mask) != 0U) eff_x = offset_x + (horizontal & ~7U);
+        if ((horizontal & enable_mask) != 0U) {
+          const uint32_t fine_x = hires ? (offset_x * 2U + (screen_x & 1U)) : offset_x;
+          eff_x = fine_x + (horizontal & ~7U);
+        }
         if ((vertical & enable_mask) != 0U) eff_y = screen_y + vertical;
       }
     }
@@ -1676,8 +1768,8 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
 
   BgRowCache& cache = bg_row_cache_[bg];
   if (cache.key != cache_key || bg_row_dirty_[bg]) {
-    const uint32_t tile_w = bg_tile_16x16_[bg] ? 16U : 8U;
-    const uint32_t tile_h = tile_w;  // SNES BG tiles are square.
+    const uint32_t tile_h = bg_tile_16x16_[bg] ? 16U : 8U;
+    const uint32_t tile_w = hires ? 16U : tile_h;
     // Cache miss: decode the tilemap entry and the selected 8-pixel row.
     const uint16_t entry = ReadBgTilemapEntry(bg, eff_x, eff_y);
 
@@ -1699,6 +1791,7 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
       const uint32_t sub_x = hflip ? (1U - sub_x_logical) : sub_x_logical;
       const uint32_t sub_y = pixel_in_y >> 3U;
       char_index = static_cast<uint16_t>(char_index + sub_x + (sub_y << 4U));
+      if (hires) char_index &= sppu::regs::kBgMapEntryCharMask;
       pixel_in_y &= 7U;
     }
 

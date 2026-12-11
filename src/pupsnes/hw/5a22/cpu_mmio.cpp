@@ -391,10 +391,8 @@ TimeMasterT ComputeNextMatch(uint8_t irq_mode, uint16_t htime, uint16_t vtime, T
   const bool v_enabled = (irq_mode & CpuMmio::kNmiTimenVIrqEnableMask) != 0U;
   const uint32_t target_h = h_enabled ? static_cast<uint32_t>(htime) : 0U;
 
-  // VTIME out-of-range when V-mode is engaged: no match this frame, but the V
-  // counter wraps each frame so the next frame will still skip. Treat as "no
-  // match" — game programmer error.
-  if (v_enabled && vtime >= sppu::regs::kLinesPerFrameNtsc) {
+  const bool interlace = ppu.IsInterlaced();
+  if (v_enabled && vtime >= Ppu::FieldLines(false, interlace)) {
     return kMatchNoMatch;
   }
   // HTIME out-of-range similarly.
@@ -411,10 +409,10 @@ TimeMasterT ComputeNextMatch(uint8_t irq_mode, uint16_t htime, uint16_t vtime, T
     // Subtract the master cycles inside the current frame so far.
     TimeMasterT inside = 0;
     for (uint32_t v = 0; v < cursor.v; ++v) {
-      inside += Ppu::LineCycles(v, cursor.field);
+      inside += Ppu::LineCycles(v, cursor.field && !interlace);
     }
     for (uint32_t h = 0; h < cursor.h; ++h) {
-      inside += Ppu::DotCost(h, cursor.v, cursor.field);
+      inside += Ppu::DotCost(h, cursor.v, cursor.field && !interlace);
     }
     frame_origin -= inside;
   }
@@ -430,20 +428,13 @@ TimeMasterT ComputeNextMatch(uint8_t irq_mode, uint16_t htime, uint16_t vtime, T
     // H-only: walk forward scanline-by-scanline.
     uint32_t v = cursor.v;
     while (true) {
-      const TimeMasterT cand = Ppu::MasterCycleAt(target_h, v, frame_origin, field);
+      const TimeMasterT cand = Ppu::MasterCycleAt(target_h, v, frame_origin, field && !interlace);
       if (cand > now) {
         return cand;
       }
       ++v;
-      if (v >= sppu::regs::kLinesPerFrameNtsc) {
-        // Compute full frame length and roll over.
-        TimeMasterT frame_len = 0;
-        for (uint32_t vv = 0; vv < sppu::regs::kLinesPerFrameNtsc; ++vv) {
-          frame_len += Ppu::LineCycles(vv, field);
-        }
-        // Reset frame_origin by adding frame length; PPU's actual frame origin
-        // is independent but the cursor walks linearly.
-        frame_origin = Ppu::MasterCycleAt(0U, 0U, frame_origin, field) + frame_len;
+      if (v >= Ppu::FieldLines(field, interlace)) {
+        frame_origin += Ppu::FieldPeriod(field, interlace);
         field = !field;
         v = 0;
       }
@@ -454,16 +445,11 @@ TimeMasterT ComputeNextMatch(uint8_t irq_mode, uint16_t htime, uint16_t vtime, T
   // target_v). For mode 10, target_h is 0 (start of line). For mode 11, both
   // h_enabled and v_enabled are true. Walk frames forward.
   while (true) {
-    const TimeMasterT cand = Ppu::MasterCycleAt(target_h, vtime, frame_origin, field);
-    if (cand > now) {
-      return cand;
+    if (vtime < Ppu::FieldLines(field, interlace)) {
+      const TimeMasterT cand = Ppu::MasterCycleAt(target_h, vtime, frame_origin, field && !interlace);
+      if (cand > now) return cand;
     }
-    // Roll to next frame.
-    TimeMasterT frame_len = 0;
-    for (uint32_t vv = 0; vv < sppu::regs::kLinesPerFrameNtsc; ++vv) {
-      frame_len += Ppu::LineCycles(vv, field);
-    }
-    frame_origin += frame_len;
+    frame_origin += Ppu::FieldPeriod(field, interlace);
     field = !field;
   }
 }

@@ -488,27 +488,10 @@ void EmulatorApp::RenderBackgroundFrame() {
     return;
   }
 
-  const float tex_w = static_cast<float>(ppu_tex_w_);
-  const float tex_h = static_cast<float>(ppu_tex_h_);
-  float draw_w = size.x;
-  float draw_h = size.y;
-
-  if (ui_state_.maintain_aspect) {
-    const float aspect = tex_w / tex_h;
-    draw_h = draw_w / aspect;
-    if (draw_h > size.y) {
-      draw_h = size.y;
-      draw_w = draw_h * aspect;
-    }
-  }
-  if (ui_state_.integer_scale) {
-    int scale_x = static_cast<int>(size.x / tex_w);
-    int scale_y = static_cast<int>(size.y / tex_h);
-    int scale = std::min(scale_x, scale_y);
-    if (scale < 1) scale = 1;
-    draw_w = tex_w * static_cast<float>(scale);
-    draw_h = tex_h * static_cast<float>(scale);
-  }
+  const auto fitted = ui_state_.maintain_aspect || ui_state_.integer_scale
+                          ? sppu::FitDisplay(ppu_tex_w_, ppu_tex_h_, size.x, size.y, ui_state_.integer_scale)
+                          : sppu::DisplaySize{size.x, size.y};
+  const auto [draw_w, draw_h] = fitted;
 
   const ImVec2 dst_min(origin.x + (size.x - draw_w) * 0.5F, origin.y + (size.y - draw_h) * 0.5F);
   const ImVec2 dst_max(dst_min.x + draw_w, dst_min.y + draw_h);

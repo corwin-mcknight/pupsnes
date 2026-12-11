@@ -141,6 +141,7 @@ set(PUPSNES_TEST_SOURCES
   src/tests/opcode_bcd_tests.cpp
   src/tests/ppu_tests.cpp
   src/tests/ppu_mode3_integration_tests.cpp
+  src/tests/ppu_hires_integration_tests.cpp
   src/tests/nmi_tests.cpp
   src/tests/hv_irq_tests.cpp
   src/tests/apu_tests.cpp
@@ -381,7 +382,11 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_blue_cgram/ppu_blue_cgram.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mode7/ppu_mode7.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mosaic/ppu_mosaic.s
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_oam_rotation/ppu_oam_rotation.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mode3/ppu_mode3.s
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_hires/ppu_mode5.s
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_hires/ppu_mode5i.s
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_hires/ppu_mode6.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/apu_upload/apu_upload.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/apu_transfers/apu_transfers.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/apu_arithmetic/apu_arithmetic.s
@@ -391,6 +396,7 @@ if(BUILD_TESTING)
   )
   set(PUPSNES_TEST_ROM_COMMON_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/pupsnes.inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_hires/scene.inc
   )
   set(PUPSNES_TEST_ROM_METADATA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/testroms)
   set(PUPSNES_TEST_ROM_OUTPUTS "")
