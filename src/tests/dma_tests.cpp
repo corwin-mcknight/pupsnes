@@ -209,7 +209,7 @@ TEST_CASE("DMA mode 1 transfers 2-byte pairs to BBAD/BBAD+1 (VRAM upload pattern
   Ppu& ppu = snes.GetPpu();
   TimeMasterT now = 100;
 
-  BusWrite(snes, 0x002100U, 0x0FU, now++);
+  BusWrite(snes, 0x002100U, 0x8FU, now++);
   BusWrite(snes, 0x002115U, 0x80U, now++);  // VMAIN: inc after $2119, +1 word
   BusWrite(snes, 0x002116U, 0x00U, now++);
   BusWrite(snes, 0x002117U, 0x00U, now++);  // VMADD = 0
@@ -387,7 +387,6 @@ TEST_CASE("DMA upload of palette + tilemap + char data renders a Mode 1 tile", "
   Ppu& ppu = snes.GetPpu();
   TimeMasterT now = 100;
 
-  BusWrite(snes, 0x002100U, 0x0FU, now++);  // brightness 15, no forced blank
   BusWrite(snes, 0x002115U, 0x80U, now++);  // VMAIN: inc after $2119
 
   // --- Build source data in WRAM ---
@@ -454,6 +453,7 @@ TEST_CASE("DMA upload of palette + tilemap + char data renders a Mode 1 tile", "
   BusWrite(snes, 0x00210EU, 0x00U, now++);  // BG1 V scroll = 0
   BusWrite(snes, 0x00212CU, 0x01U, now++);  // TM = BG1
 
+  BusWrite(snes, 0x002100U, 0x0FU, now++);  // Enable display after the uploads.
   // Render a frame.
   ppu.CatchUpTo(262U * 1364U + 100U);
   const FrameBufferView view = ppu.BuildFrontView();

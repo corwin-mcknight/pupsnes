@@ -445,12 +445,12 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
     }
     case sppu::regs::kRdVramL: {
       const uint8_t value = static_cast<uint8_t>(vram_prefetch_ & 0xFFU);
-      MaybeAdvanceVramReadOnPort(/*is_high_port=*/false);
+      MaybeAdvanceVramReadOnPort(/*is_high_port=*/false, current_time);
       return read_ppu1(value);
     }
     case sppu::regs::kRdVramH: {
       const uint8_t value = static_cast<uint8_t>((vram_prefetch_ >> 8) & 0xFFU);
-      MaybeAdvanceVramReadOnPort(/*is_high_port=*/true);
+      MaybeAdvanceVramReadOnPort(/*is_high_port=*/true, current_time);
       return read_ppu1(value);
     }
     case sppu::regs::kRdCgram: {
@@ -554,13 +554,9 @@ FrameBufferView Ppu::BuildFrontView() const {
 
 bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data) {
   if (pending_writes_count_ >= kPendingWriteLogSize) {
-    // Soft-limit flush: the log filled without any intervening read/catch-up
-    // draining it. Apply everything synchronously up to the new entry's
-    // cycle so no write is lost. Because enqueues are monotonic in cycle,
-    // all queued entries have cycle <= this one and the drain clears the
-    // whole log. The pixel-accurate replay timing for any pixels the dot
-    // loop hasn't yet emitted is traded away here — this is a fail-safe,
-    // not the hot path.
+    // Replay at the correct scanlines even on overflow. As on a read,
+    // drain any remaining partial-dot writes through the bus timestamp.
+    CatchUpTo(cycle);
     DrainPendingWritesUpTo(cycle);
   }
   (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data, prior_bus_data};
@@ -1181,9 +1177,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
     case sppu::regs::kInidisp:
     case sppu::regs::kObsel:
     case sppu::regs::kSetini:
-    case sppu::regs::kOamData:
-    case sppu::regs::kVmDataL:
-    case sppu::regs::kVmDataH: SyncObjPipeline(h_); break;
+    case sppu::regs::kOamData: SyncObjPipeline(h_); break;
     default: break;
   }
   switch (offset) {
@@ -1245,30 +1239,26 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
     case sppu::regs::kVmain: vmain_ = data; break;
     case sppu::regs::kVmAddL:
       vmadd_ = static_cast<uint16_t>((vmadd_ & 0xFF00U) | data);
-      PrefetchVram();
+      PrefetchVram(cycle);
       break;
     case sppu::regs::kVmAddH: {
       const uint32_t low_byte = static_cast<uint32_t>(vmadd_ & 0x00FFU);
       const uint32_t high_byte = static_cast<uint32_t>(data) << 8U;
       vmadd_ = static_cast<uint16_t>(low_byte | high_byte);
-      PrefetchVram();
+      PrefetchVram(cycle);
       break;
     }
-    case sppu::regs::kVmDataL: {
-      const uint16_t byte_addr = static_cast<uint16_t>(static_cast<uint32_t>(TranslateVramAddress(vmadd_)) << 1U);
-      (*vram_)[byte_addr] = data;
-      MaybeIncrementVmaddOnPort(/*is_high_port=*/false);
-      // VRAM write may touch any BG's tilemap or tile data — conservatively
-      // dirty every BG's row cache so the next fetch re-reads from VRAM.
-      bg_row_dirty_.fill(true);
-      break;
-    }
+    case sppu::regs::kVmDataL:
     case sppu::regs::kVmDataH: {
-      const uint32_t word_addr_shifted = static_cast<uint32_t>(TranslateVramAddress(vmadd_)) << 1U;
-      const uint16_t byte_addr = static_cast<uint16_t>(word_addr_shifted | 1U);
-      (*vram_)[byte_addr] = data;
-      MaybeIncrementVmaddOnPort(/*is_high_port=*/true);
-      bg_row_dirty_.fill(true);
+      const bool high = offset == sppu::regs::kVmDataH;
+      if (CpuCanAccessVram(cycle)) {
+        SyncObjPipeline(h_);
+        const uint32_t word = TranslateVramAddress(vmadd_);
+        (*vram_)[static_cast<uint16_t>(word * 2U + (high ? 1U : 0U))] = data;
+        bg_row_dirty_.fill(true);
+      }
+      // The port advances the raw word address even when VRAM is busy.
+      MaybeIncrementVmaddOnPort(high);
       break;
     }
 
@@ -1473,7 +1463,20 @@ uint16_t Ppu::VmainIncrementStep() const {
   }
 }
 
-void Ppu::PrefetchVram() { vram_prefetch_ = ReadVramWord(TranslateVramAddress(vmadd_)); }
+bool Ppu::CpuCanAccessVram(TimeMasterT cycle) const {
+  if (forced_blank_) return true;
+  // A write inside the final dot can replay at dot zero of the next
+  // line. Classify it by bus time, including across the frame wrap.
+  if (h_ == 0U && cycle < local_time_ - partial_dot_cycles_) {
+    return v_ == 0U || v_ > VblankStartLine();
+  }
+  return v_ >= VblankStartLine();  // HBlank alone never grants access.
+}
+
+void Ppu::PrefetchVram(TimeMasterT cycle) {
+  // Invalid refills use ares' deterministic zero. See docs/vram-ports.md.
+  vram_prefetch_ = CpuCanAccessVram(cycle) ? ReadVramWord(TranslateVramAddress(vmadd_)) : 0U;
+}
 
 void Ppu::MaybeIncrementVmaddOnPort(bool is_high_port) {
   const bool increment_on_high = (vmain_ & sppu::regs::kVmainIncrementOnHighMask) != 0U;
@@ -1482,12 +1485,12 @@ void Ppu::MaybeIncrementVmaddOnPort(bool is_high_port) {
   }
 }
 
-void Ppu::MaybeAdvanceVramReadOnPort(bool is_high_port) {
+void Ppu::MaybeAdvanceVramReadOnPort(bool is_high_port, TimeMasterT cycle) {
   // RDVRAML/H reload the prefetch latch from the *current* vmadd_ and then
   // advance vmadd_ — same gating as the write-side increment.
   const bool increment_on_high = (vmain_ & sppu::regs::kVmainIncrementOnHighMask) != 0U;
   if (is_high_port == increment_on_high) {
-    PrefetchVram();
+    PrefetchVram(cycle);
     vmadd_ = static_cast<uint16_t>(vmadd_ + VmainIncrementStep());
   }
 }
