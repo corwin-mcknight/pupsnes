@@ -6,8 +6,6 @@
 
 Correct implementation must account for when memory is available, which address or latch an access affects, and when each value is consumed by rendering. Placing a write at the correct dot does not by itself establish those behaviors. Investigate each port and register family against hardware evidence, including active display, blanking transitions, and writes around fetch boundaries.
 
-**A register read can change an unfinished pixel ([#36](https://github.com/corwin-mcknight/pupsnes/issues/36)).** The full log now replays completed dots and retains pending mid-dot writes for bus-paced traffic. A read still drains through its timestamp, which can change the pixel in progress. See the [CGRAM reproduction](docs/cgram.md#limits).
-
 ## DMA, HDMA, and refresh scheduling
 
 **DMA still executes as an inline burst.** `DmaController::Trigger` performs the complete transfer and returns its end time; the CPU register handler then advances machine time to that endpoint. The transfer has timestamped accesses, but its interaction with events that should interleave with it needs investigation, especially HDMA and refresh. The audit did not establish a particular game failure from this interaction.

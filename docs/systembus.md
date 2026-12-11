@@ -74,7 +74,13 @@ For PPU registers, the contract is **writes queue, reads catch up**. APU port wr
 3. The target's next `tick()` replays the log in order as it advances time, interleaving replay with per-device work (dot emission for the PPU).
 4. Control returns immediately.
 
-Enqueues are monotonic in cycle because the CPU's master time advances monotonically. When the PPU's 16,384-entry log fills, the PPU catches up to the incoming cycle and drains through the current dot's start. It compacts any later writes before appending the new entry. Only a synthetic burst filling the entire log after the start of a single unfinished dot forces a drain through the incoming cycle. See [#36](https://github.com/corwin-mcknight/pupsnes/issues/36) for unfinished-pixel behavior during register reads.
+Enqueues are monotonic in cycle because the CPU's master time advances monotonically. When the PPU's 16,384-entry log fills, the PPU catches up to the incoming cycle and drains through the current dot's start. It compacts any later writes before appending the new entry. Only a synthetic burst filling the entire log after the start of a single unfinished dot forces a drain through the incoming cycle.
+
+### Partial-dot replay
+
+The renderer samples writes through **dot start** inclusively. A CPU read sees writes through **bus time** inclusively. When either a read or a full log must drain a later write inside an unfinished dot, the PPU first resolves that dot's pixel and OBJ operation with the original inputs. It saves both color samples together in [hires modes](hires.md), keeps the preceding palette address available to CGRAM ports, and reports only completed OBJ flags to STAT77. Later drains in the same dot reuse the sample. Dot completion publishes the pixel data, drawn bit and new flags, then advances the beam. Ordinary catch-up can still stop mid-dot without sampling.
+
+The [#36 regression](https://github.com/corwin-mcknight/pupsnes/issues/36) exercises [CGRAM readback and pixel ordering](cgram.md#limits) with split and batched catch-up. Its one-clock bus intervals and 16,384 writes within a dot are synthetic stress cases. They establish replay consistency without claiming CPU or DMA throughput or a game failure.
 
 ### Device API signatures
 

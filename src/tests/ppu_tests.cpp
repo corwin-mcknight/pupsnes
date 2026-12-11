@@ -2894,6 +2894,66 @@ TEST_CASE("Pending log overflow preserves the beam at a redirected CGRAM commit"
   CHECK(ppu.GetCgram()[7] == 0);
 }
 
+TEST_CASE("Partial-dot drains expose CGRAM to the CPU without recoloring the unfinished BG pixel",
+          "[unit][ppu][cgram][replay]") {
+  enum class Drain : uint8_t { kNone, kRead, kFullLog };
+  for (const auto drain : {Drain::kNone, Drain::kRead, Drain::kFullLog}) {
+    for (bool split : {false, true}) {
+      CAPTURE(static_cast<int>(drain), split);
+      SNES snes;
+      Ppu& ppu = snes.GetPpu();
+      TimeMasterT now = 0;
+      BusWrite(snes, sppu::regs::kVmain, 0x80, now++);
+      uint8_t pixels[64];
+      std::fill_n(pixels, 64, 1);
+      WriteTile2bpp(snes, 0x1000, 0, pixels, now);
+      WriteCgramWord(snes, 1, 0x1234, now);
+      BusWrite(snes, sppu::regs::kBg12Nba, 1, now++);
+      BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmBg1Mask, now++);
+      BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+      BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+      BusWrite(snes, sppu::regs::kCgData, 0xAA, 1640);
+      constexpr TimeMasterT kDot = 1652;  // Line 1, x=50.
+      if (split) ppu.CatchUpTo(kDot + 1);
+      if (drain == Drain::kFullLog) {
+        // Empty the setup log, then force the no-compaction fallback.
+        (void)BusRead(snes, sppu::regs::kStat77, kDot + 1);
+        for (unsigned i = 1; i < 16384; ++i) BusWrite(snes, sppu::regs::kTs, 0, kDot + 1);
+      }
+      BusWrite(snes, sppu::regs::kCgData, 0x55, kDot + 1);
+      if (drain == Drain::kFullLog) {
+        BusWrite(snes, sppu::regs::kVmDataH, 0x77, kDot + 2);
+        REQUIRE(ppu.GetPendingWriteCount() == 1);
+        REQUIRE(ppu.GetCgram()[1] == 0x55AA);
+      } else if (drain == Drain::kRead) {
+        (void)BusRead(snes, sppu::regs::kStat77, kDot + 2);
+        BusWrite(snes, sppu::regs::kTs, 0, kDot + 3);  // Force a second drain.
+        REQUIRE(BusRead(snes, sppu::regs::kRdCgram, kDot + 3).data == 0xAA);
+      }
+      if (split) {
+        ppu.CatchUpTo(kDot + 3);
+        constexpr uint32_t kIndex = sppu::regs::kFrameBufferWidth + sppu::regs::kVisibleHStart + 50;
+        constexpr uint32_t kBit = 1U << (kIndex % 8U);
+        CHECK((ppu.GetDrawnMask()[kIndex / 8U] & kBit) == 0);
+        ppu.CatchUpTo(kDot + 4);
+        CHECK((ppu.GetDrawnMask()[kIndex / 8U] & kBit) != 0);
+        CHECK(ppu.GetBackBuffer()[kIndex] == 0x1234);
+      }
+      ppu.CatchUpTo(kFrameEndNtsc);
+      const auto view = ppu.BuildFrontView();
+      CHECK(view.pixels[49] == 0x1234);
+      CHECK(view.pixels[50] == 0x1234);
+      CHECK(view.pixels[51] == 0x55AA);
+      CHECK(ppu.GetVmadd() == (drain == Drain::kFullLog ? 0x1009 : 0x1008));
+      BusWrite(snes, sppu::regs::kInidisp, 0x8F, kFrameEndNtsc);
+      now = kFrameEndNtsc + 8;
+      SetVramAddress(snes, 0x1008, now);
+      CHECK(BusRead(snes, sppu::regs::kRdVramH, now).data == 0);
+      CHECK(ppu.GetPendingWriteCount() == 0);
+    }
+  }
+}
+
 TEST_CASE("CGRAM reads and writes share byte phase and retain the write buffer", "[unit][ppu][cgram]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();
@@ -3236,10 +3296,18 @@ TEST_CASE("Hires CGRAM replay retains the main sample of the completed dot", "[u
     REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot).data == 0x84);
     REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot + 1).data == 0xB5);
     REQUIRE(snes.GetPpu().GetCgadd() == 8);
+    // A forced drain during the second dot must preserve both samples.
+    BusWrite(snes, sppu::regs::kTs, 0, after_dot + 2);
+    BusWrite(snes, sppu::regs::kTm, 0, after_dot + 2);
+    (void)BusRead(snes, sppu::regs::kStat77, after_dot + 3);
     snes.GetPpu().CatchUpTo(kFrameEndNtsc);
     const auto view = snes.GetPpu().BuildFrontView();
     REQUIRE(view.pixels[0] == 0x1234);
     REQUIRE(view.pixels[1] == 0x3584);
+    REQUIRE(view.pixels[2] == 0x1234);
+    REQUIRE(view.pixels[3] == 0x3584);
+    REQUIRE(view.pixels[4] == 0);
+    REQUIRE(view.pixels[5] == 0);
   }
 }
 
@@ -5479,6 +5547,18 @@ TEST_CASE("OBJ range-over asserts during the preceding line's 33rd selection", "
   REQUIRE(f.Flags(ObjDotTime(40, 66) - 1U) == 0U);
   REQUIRE(f.Flags(ObjDotTime(40, 66)) == 0x40U);
   REQUIRE(f.Flags(ObjDotTime(41, 0)) == 0x40U);
+}
+
+TEST_CASE("Mid-dot blanking cannot cancel selection or expose STAT77 before completion",
+          "[unit][ppu][obj-timing][replay]") {
+  ObjLimitFixture f;
+  for (uint8_t i = 0; i < 33U; ++i) f.Sprite(i, 0);
+  f.Start();
+  f.now = ObjDotTime(40, 65) + 1U;
+  f.Write(sppu::regs::kInidisp, 0x8FU);
+  CHECK(f.Flags(f.now) == 0U);
+  CHECK(f.snes.GetPpu().IsForcedBlank());
+  CHECK(f.Flags(ObjDotTime(40, 66)) == 0x40U);
 }
 
 TEST_CASE("OBJ time-over distinguishes the 34th fetch from the 35th tile setup", "[unit][ppu][obj-timing]") {
