@@ -101,6 +101,7 @@ void Ppu::Reset() {
   brightness_ = 0;
   inidisp_window_open_ = false;
   inidisp_window_glitch_ = 0;
+  requested_interlace_ = interlace_ = front_interlace_ = false;
   obj_interlace_ = false;
   overscan_ = false;
 
@@ -234,7 +235,7 @@ void Ppu::CatchUpTo(TimeMasterT target) {
     return;  // idempotent
   }
   while (local_time_ < target) {
-    const TimeMasterDeltaT dot_cost = DotCost(h_, v_, field_);
+    const TimeMasterDeltaT dot_cost = DotCost(h_, v_, field_ && !interlace_);
     const TimeMasterDeltaT remaining_dot = dot_cost - partial_dot_cycles_;
     const TimeMasterDeltaT available = target - local_time_;
 
@@ -283,6 +284,12 @@ void Ppu::CatchUpTo(TimeMasterT target) {
       // clear drawn mask for the new frame.
       OnEndOfFrame();
       field_ = !field_;
+      // Latch the next field as a unit so the scheduled frame and VBlank
+      // fences agree with the counter and the completed image.
+      if (interlace_ != requested_interlace_) {
+        interlace_ = requested_interlace_;
+        snes_->GetCpuMmio().OnFieldTimingChange(local_time_);
+      }
       drawn_mask_->fill(0);
     }
   }
@@ -292,6 +299,7 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
   uint32_t h = h_;
   uint32_t v = v_;
   bool field = field_;
+  bool interlace = interlace_;
   // Anchor at the in-progress dot's start cycle, mirroring CatchUpTo.
   TimeMasterT dot_start = local_time_ - static_cast<TimeMasterT>(partial_dot_cycles_);
   // Finish the current line dot by dot, then skip whole lines, then walk the
@@ -300,19 +308,20 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
     if (h == 0) {
       // At a line boundary: skip whole lines while `t` lies past them.
       while (true) {
-        const auto line_cycles = static_cast<TimeMasterT>(LineCycles(v, field));
+        const auto line_cycles = static_cast<TimeMasterT>(LineCycles(v, field && !interlace));
         if (t < dot_start + line_cycles) {
           break;
         }
         dot_start += line_cycles;
         ++v;
-        if (v >= sppu::regs::kLinesPerFrameNtsc) {
+        if (v >= FieldLines(field, interlace)) {
           v = 0;
           field = !field;  // Matches the frame-wrap toggle in CatchUpTo.
+          interlace = requested_interlace_;
         }
       }
     }
-    const auto dot_cycles = static_cast<TimeMasterT>(DotCost(h, v, field));
+    const auto dot_cycles = static_cast<TimeMasterT>(DotCost(h, v, field && !interlace));
     if (t < dot_start + dot_cycles) {
       break;
     }
@@ -321,9 +330,10 @@ EmuEventHv Ppu::ProjectHvAt(TimeMasterT t) const {
     if (h >= sppu::regs::kDotsPerLine) {
       h = 0;
       ++v;
-      if (v >= sppu::regs::kLinesPerFrameNtsc) {
+      if (v >= FieldLines(field, interlace)) {
         v = 0;
         field = !field;
+        interlace = requested_interlace_;
       }
     }
   }
@@ -351,14 +361,7 @@ bool Ppu::PeekNmiLine() const {
 
 void Ppu::OnVblankNmiBoundarySignal(TimeMasterT master_time) {
   snes_->joypad->OnVblankStart(master_time);
-  // One frame period between consecutive /NMI falling edges. Frame length is
-  // kLinesPerFrameNtsc × kNormalLineCycles master cycles, minus 4 when the
-  // short line at V=240 with field_==true lies within that frame. At boundary
-  // firing, field_ is the current frame's field (it toggles at V=0 of the
-  // next frame, AFTER V=240), so the short-line saving applies regardless of
-  // whether the threshold is V=225 (V=240 still ahead in the same frame) or
-  // V=240 (the boundary IS the short line's start).
-  //
+  // The interval to the next falling edge includes this field’s blanking.
   // Only the falling edge needs a fence. The rising edge doesn't latch
   // anything new — the CPU's NMI flip-flop was already set on the falling
   // edge and persists until interrupt acknowledge or NMITIMEN.7 clear.
@@ -533,7 +536,9 @@ void Ppu::WriteRegister(uint32_t offset, uint8_t data, TimeMasterT current_time)
 
 FrameBufferView Ppu::BuildFrontView() const {
   const uint32_t logical_height = (force_overscan_draw_ || overscan_) ? 239U : 224U;
-  if (front_hires_) return {display_->data(), 512U, logical_height, 512U};
+  if (front_hires_ || front_interlace_) {
+    return {display_->data(), front_hires_ ? 512U : 256U, logical_height * (front_interlace_ ? 2U : 1U), 512U};
+  }
   // Point at the first visible pixel (H=22, V=1) of the grid so consumers can
   // treat the view as a logical 256×(224|239) image. The full 341×313 grid
   // stays accessible via GetFrontBuffer() for overlays that need H/V-blank
@@ -588,7 +593,7 @@ void Ppu::AdvanceHv() {
     obj_next_dot_ = 0;
     obj_sync_dot_ = 0;
     for (auto& c : bg_row_cache_) c.key = -1;
-    if (v_ >= sppu::regs::kLinesPerFrameNtsc) {
+    if (v_ >= FieldLines(field_, interlace_)) {
       v_ = 0;
       obj_range_over_ = false;
       obj_time_over_ = false;
@@ -1119,15 +1124,26 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
 
 void Ppu::OnEndOfFrame() {
   std::swap(front_buffer_, back_buffer_);
+  const bool seed_other_field = !front_interlace_ || front_hires_ != back_hires_;
+  front_interlace_ = interlace_;
   front_hires_ = back_hires_;
   back_hires_ = false;
-  if (front_hires_) {
+  if (front_hires_ || front_interlace_) {
     for (uint32_t y = 0; y < 239U; ++y) {
       const auto src = FramebufferIndexFor(sppu::regs::kVisibleHStart, y + sppu::regs::kVisibleVStartNtsc);
-      auto* dst = display_->data() + y * 512U;
-      for (uint32_t x = 0; x < 256U; ++x) {
-        dst[2U * x] = (*even_buffer_)[src + x];
-        dst[2U * x + 1U] = (*front_buffer_)[src + x];
+      const auto row = interlace_ ? 2U * y + static_cast<uint32_t>(field_) : y;
+      auto* dst = display_->data() + row * 512U;
+      if (front_hires_) {
+        for (uint32_t x = 0; x < 256U; ++x) {
+          dst[2U * x] = (*even_buffer_)[src + x];
+          dst[2U * x + 1U] = (*front_buffer_)[src + x];
+        }
+      } else {
+        std::copy_n(front_buffer_->data() + src, 256U, dst);
+      }
+      // Never weave an unrelated previous resolution into the first field.
+      if (interlace_ && seed_other_field) {
+        std::copy_n(dst, front_hires_ ? 512U : 256U, display_->data() + (row ^ 1U) * 512U);
       }
     }
   }
@@ -1279,6 +1295,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       break;
 
     case sppu::regs::kSetini:
+      requested_interlace_ = (data & sppu::regs::kSetiniInterlaceMask) != 0U;
       obj_interlace_ = (data & sppu::regs::kSetiniObjInterlaceMask) != 0U;
       overscan_ = (data & sppu::regs::kSetiniOverscanMask) != 0U;
       m7_extbg_ = (data & sppu::regs::kSetiniExtbgMask) != 0U;
@@ -1617,7 +1634,10 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
   }
   screen_y = MosaicSourceY(bg, screen_y);
   // Hires fetches use the hardware V counter (first visible line is 1).
-  if (hires) screen_y += sppu::regs::kVisibleVStartNtsc;
+  if (hires) {
+    screen_y += sppu::regs::kVisibleVStartNtsc;
+    if (interlace_) screen_y = 2U * screen_y + static_cast<uint32_t>(field_ && (mosaic_enabled_ & (1U << bg)) == 0U);
+  }
   uint32_t eff_x = screen_x + (hires ? 2U : 1U) * bg_hofs_[bg];
   uint32_t eff_y = screen_y + bg_vofs_[bg];
   if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {

@@ -423,14 +423,15 @@ void UploadBackOverlayToTexture(const Ppu& ppu) {
   // Iterate using full-grid coordinates so back[] and mask[] indexing matches
   // the same origin as BuildFrontView / FramebufferIndexFor.
   for (uint32_t y_logical = 0; y_logical < view.height; ++y_logical) {
-    const uint32_t y_grid = y_logical + sppu::regs::kVisibleVStartNtsc;
+    const bool woven = view.height > 239U;
+    const uint32_t y_grid = (woven ? y_logical / 2U : y_logical) + sppu::regs::kVisibleVStartNtsc;
     const bool wide = view.width == 512U;
     uint32_t* dst_row = scratch.data() + static_cast<std::size_t>(y_logical) * view.width;
     for (uint32_t x_logical = 0; x_logical < view.width; ++x_logical) {
       const uint32_t x_grid = (wide ? x_logical / 2U : x_logical) + sppu::regs::kVisibleHStart;
       const std::size_t idx = static_cast<std::size_t>(y_grid) * sppu::regs::kFrameBufferWidth + x_grid;
       const bool drawn = ((mask[idx >> 3U] >> (idx & 7U)) & 1U) != 0U;
-      if (!drawn) {
+      if (!drawn || (woven && (y_logical % 2U != static_cast<uint32_t>(ppu.GetField())))) {
         dst_row[x_logical] = 0;  // fully transparent
         continue;
       }

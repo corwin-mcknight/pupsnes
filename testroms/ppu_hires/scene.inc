@@ -76,7 +76,12 @@ palette_loop:
     stz $212F
     stz $2130
     stz $2131
+.ifdef Interlace
+    lda #1
+    sta $2133
+.else
     stz $2133
+.endif
 .if Mode = 5
     lda #5
 .else

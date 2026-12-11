@@ -4933,12 +4933,14 @@ TEST_CASE("OBJ wrap uses eight-bit Y before field expansion independently of scr
     // Setup finishes after the initial line zero. Observe the next two fields.
     for (uint32_t frame : {2U, 3U}) {
       CAPTURE(mode, frame);
-      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc);
+      const bool woven = (mode & 1U) != 0U;
+      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc + (woven && frame == 3U ? 1364U : 0U));
       const bool interlace = (mode & 2U) != 0U;
       const auto first = interlace ? (frame == 2U ? 5U : 4U) : 2U;
-      CheckObjRow(f, 0, 0, first);
-      CheckObjRow(f, 8, 0, 7U - first);
-      REQUIRE(f.Pixel(0, interlace ? 2U : 6U) == 0U);
+      const uint32_t row = woven && frame == 2U ? 1U : 0U;
+      CheckObjRow(f, 0, row, first);
+      CheckObjRow(f, 8, row, 7U - first);
+      REQUIRE(f.Pixel(0, (interlace ? 2U : 6U) * (woven ? 2U : 1U) + row) == 0U);
     }
   }
 }
@@ -5223,4 +5225,37 @@ TEST_CASE("OBJ pipeline catch-up partitioning preserves fetched output and statu
   for (uint32_t y = 0; y < 224U; ++y) {
     for (uint32_t x = 0; x < 256U; ++x) REQUIRE(whole->Pixel(x, y) == sliced->Pixel(x, y));
   }
+}
+
+TEST_CASE("Interlace weaves successive low-resolution fields and exits without stale rows", "[unit][ppu][hires]") {
+  SNES snes;
+  snes.Reset();
+  auto& ppu = snes.GetPpu();
+  TimeMasterT now = 0;
+  constexpr TimeMasterT kPeriod = 262U * 1364U;
+  BusWrite(snes, sppu::regs::kInidisp, 15U, now++);
+  BusWrite(snes, sppu::regs::kSetini, 5U, now++);
+  WriteCgramWord(snes, 0, 31U, now);
+  ppu.CatchUpTo(kPeriod);
+  REQUIRE(ppu.BuildFrontView().height == 239U);
+  const auto second = 2U * kPeriod;
+  ppu.CatchUpTo(second);
+  auto view = ppu.BuildFrontView();
+  REQUIRE(view.height == 478U);
+  REQUIRE(view.width == 256U);
+  REQUIRE(view.pixels[0] == 31U);
+  REQUIRE(view.pixels[477U * view.stride + 255U] == 31U);
+  now = second;
+  WriteCgramWord(snes, 0, 992U, now);
+  const auto third = second + 263U * 1364U;
+  REQUIRE(ppu.ProjectHvAt(third - 4U).v == 262U);
+  ppu.CatchUpTo(third);
+  view = ppu.BuildFrontView();
+  REQUIRE(view.pixels[0] == 992U);
+  REQUIRE(view.pixels[view.stride] == 31U);
+  BusWrite(snes, sppu::regs::kSetini, 0U, third);
+  ppu.CatchUpTo(third + kPeriod);
+  REQUIRE_FALSE(ppu.IsInterlaced());
+  ppu.CatchUpTo(third + 2U * kPeriod);
+  REQUIRE(ppu.BuildFrontView().height == 224U);
 }

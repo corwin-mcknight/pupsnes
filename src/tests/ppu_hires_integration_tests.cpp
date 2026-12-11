@@ -12,9 +12,9 @@
 namespace {
 
 // Independent scene description. No tilemap, plane, or PPU helpers.
-uint16_t ExpectedSample(unsigned mode, uint32_t x, uint32_t y) {
+uint16_t ExpectedSample(unsigned mode, uint32_t x, uint32_t y, bool woven) {
   uint32_t u = x + 6U;
-  uint32_t v = y + 3U;
+  uint32_t v = y + (woven ? 4U : 3U);
   if (mode == 6U && u >= 16U) {
     const auto lookup = u / 16U - 1U;
     if (lookup % 2U == 0U) u += 32U;
@@ -33,27 +33,42 @@ uint16_t ExpectedSample(unsigned mode, uint32_t x, uint32_t y) {
 
 TEST_CASE("Hires ROMs match the full priority, flip, fine scroll and offset patterns",
           "[unit][ppu][integration][hires]") {
-  for (unsigned mode : {5U, 6U}) {
-    CAPTURE(mode);
-    const auto name = mode == 5U ? "ppu_mode5.sfc" : "ppu_mode6.sfc";
+  struct Scene {
+    unsigned mode;
+    bool woven;
+    const char* name;
+  };
+  for (const auto& [mode, woven, name] : {Scene{5U, false, "ppu_mode5.sfc"}, Scene{6U, false, "ppu_mode6.sfc"},
+                                        Scene{5U, true, "ppu_mode5i.sfc"}}) {
+    CAPTURE(name);
     std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / name, std::ios::binary);
     REQUIRE(input.good());
     const std::vector<uint8_t> rom{std::istreambuf_iterator<char>(input), {}};
     pupsnes::SNES snes;
     REQUIRE(snes.LoadRom(rom).ok);
     snes.Reset();
-    const auto error = pupsnes::tools::DriveMachineToMasterTime(snes, 5U * 262U * 1364U);
+    std::vector<pupsnes::TimeMasterT> boundaries;
+    snes.SetFrameReadyCallback([&](const pupsnes::FrameBufferView&) {
+      boundaries.push_back(snes.GetPpu().GetCursor().local_time);
+    });
+    const auto error = pupsnes::tools::DriveMachineToMasterTime(snes, (5U * 262U + 2U) * 1364U);
     INFO(error.value_or(""));
     REQUIRE_FALSE(error.has_value());
     const auto view = snes.GetPpu().BuildFrontView();
     REQUIRE(view.width == 512U);
-    REQUIRE(view.height == 224U);
+    REQUIRE(view.height == (woven ? 448U : 224U));
+    REQUIRE(boundaries.size() == 5U);
+    if (woven) {
+      REQUIRE(boundaries[2] - boundaries[1] == 263U * 1364U);
+      REQUIRE(boundaries[3] - boundaries[2] == 262U * 1364U);
+      REQUIRE(boundaries[4] - boundaries[3] == 263U * 1364U);
+    }
     for (uint32_t y = 0; y < view.height; ++y) {
       for (uint32_t x = 0; x < view.width; ++x) {
         const auto sample = view.pixels[y * view.stride + x];
-        if (sample != ExpectedSample(mode, x, y)) {
+        if (sample != ExpectedSample(mode, x, y, woven)) {
           CAPTURE(x, y);
-          REQUIRE(sample == ExpectedSample(mode, x, y));
+          REQUIRE(sample == ExpectedSample(mode, x, y, woven));
         }
       }
     }

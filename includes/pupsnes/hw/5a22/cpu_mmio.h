@@ -143,6 +143,10 @@ class CpuMmio : public Device {
   // /IRQ, then re-arms the next match according to the current trigger mode.
   // Lives on CpuMmio because it owns the register surface and IRQ line state.
   void HandleIrqMatch(TimeMasterT t);
+  void OnFieldTimingChange(TimeMasterT now) {
+    // A match at the boundary itself is still valid.
+    if (scheduled_match_time_ != now) RescheduleIrqMatchFrom(now);
+  }
 
   // Live $420C shadow, consumed by DmaController and exposed to the debugger.
   [[nodiscard]] uint8_t GetHdmaEn() const { return hdmaen_; }

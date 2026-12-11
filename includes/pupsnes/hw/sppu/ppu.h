@@ -146,6 +146,7 @@ class Ppu : public Device {
   [[nodiscard]] bool GetForceOverscanDraw() const { return force_overscan_draw_; }
   [[nodiscard]] uint32_t GetDotH() const { return h_; }
   [[nodiscard]] uint32_t GetDotV() const { return v_; }
+  [[nodiscard]] bool IsInterlaced() const { return interlace_; }
   [[nodiscard]] bool GetField() const { return field_; }
   [[nodiscard]] uint16_t GetOphct() const { return ophct_; }
   [[nodiscard]] uint16_t GetOpvct() const { return opvct_; }
@@ -217,8 +218,16 @@ class Ppu : public Device {
   }
 
   // Pure timing helpers — exposed for tests and the debugger time display.
-  // NTSC non-interlace only in v1; PAL / interlaced long-line support lands
-  // with the timing overhaul later.
+  // NTSC field zero gains a line in interlace. Neither field has a short
+  // scanline there. Timing callers pass false to the progressive short-line
+  // helpers when interlaced.
+  [[nodiscard]] static constexpr uint32_t FieldLines(bool field, bool interlace) {
+    return sppu::regs::kLinesPerFrameNtsc + static_cast<uint32_t>(interlace && !field);
+  }
+  [[nodiscard]] static constexpr TimeMasterT FieldPeriod(bool field, bool interlace) {
+    return static_cast<TimeMasterT>(FieldLines(field, interlace)) * sppu::regs::kNormalLineCycles -
+           (field && !interlace ? 4U : 0U);
+  }
   [[nodiscard]] static constexpr bool IsShortLine(uint32_t v, bool field) {
     // fullsnes: "On NTSC non-interlaced mode, V=240 becomes 1360 cycles on
     // every other frame." We flag the `field_=true` frame as the short one.
@@ -270,12 +279,7 @@ class Ppu : public Device {
   // (replay writes apply at the in-progress dot; the cursor IS the counter).
   [[nodiscard]] EmuEventHv CursorHv() const { return {static_cast<uint16_t>(v_), static_cast<uint16_t>(h_)}; }
 
-  // Frame length in master cycles, accounting for the short-line saving at
-  // V=240 on field=1 NTSC frames.
-  [[nodiscard]] TimeMasterT NextFramePeriod() const {
-    return static_cast<TimeMasterT>(sppu::regs::kLinesPerFrameNtsc) * sppu::regs::kNormalLineCycles -
-           (field_ ? 4U : 0U);
-  }
+  [[nodiscard]] TimeMasterT NextFramePeriod() const { return FieldPeriod(field_, interlace_); }
 
   // 64K-wrapped VRAM byte read; shared by FetchBgPixel and FetchObjPixel.
   [[nodiscard]] uint8_t GetVramByte(uint32_t addr) const { return (*vram_)[addr & 0xFFFFU]; }
@@ -528,6 +532,9 @@ class Ppu : public Device {
   uint16_t obj_region1_word_ = 0;
 
   // Decoded SETINI ($2133).
+  bool requested_interlace_ = false;
+  bool interlace_ = false;
+  bool front_interlace_ = false;
   bool obj_interlace_ = false;
   bool overscan_ = false;
   // Emulator-only override forcing the view to report 239 rows even when the
