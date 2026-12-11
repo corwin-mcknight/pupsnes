@@ -77,6 +77,55 @@ TEST_CASE("INIDISP write queues, decoded only after a read catches up", "[unit][
   REQUIRE(ppu.GetPendingWriteCount() == 0);
 }
 
+TEST_CASE("INIDISP write renders its first dot from the preceding bus byte", "[unit][ppu][inidisp]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+
+  // Backdrop (CGRAM word 0) is white, so brightness and blanking are visible.
+  const auto scene = [&snes]() {
+    snes.GetPpu().Reset();
+    BusWrite(snes, sppu::regs::kCgAdd, 0, /*now=*/0);
+    BusWrite(snes, sppu::regs::kCgData, 0xFF, /*now=*/1);
+    BusWrite(snes, sppu::regs::kCgData, 0x7F, /*now=*/2);
+  };
+  const auto pixel = [&ppu](uint32_t h, uint32_t v) {
+    return ppu.GetBackBuffer()[static_cast<std::size_t>(v) * sppu::regs::kFrameBufferWidth + h];
+  };
+  // Dot 100 of line 40 is inside the visible window and late enough that no
+  // earlier write can be replayed to the same dot.
+  const TimeMasterT dot_cycle = 40U * sppu::regs::kNormalLineCycles + 100U * 4U;
+
+  SECTION("brightness: stale 0xF lasts one dot, written 0 follows") {
+    scene();
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, /*now=*/10);
+    // Leave 0x0F on the data bus, then write brightness 0 at dot 100.
+    BusWrite(snes, 0x7E0000, 0x0F, dot_cycle - 8U);
+    BusWrite(snes, sppu::regs::kInidisp, 0x00, dot_cycle);
+    ppu.CatchUpTo(dot_cycle + 12U);
+    REQUIRE(pixel(100, 40) == 0x7FFFU);
+    REQUIRE(pixel(101, 40) == Ppu::BrightnessScale(0x7FFFU, 0));
+  }
+
+  SECTION("blanking: stale blank bit hides one dot of an unblanked write") {
+    scene();
+    BusWrite(snes, 0x7E0000, 0x8F, dot_cycle - 8U);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, dot_cycle);
+    ppu.CatchUpTo(dot_cycle + 12U);
+    REQUIRE(pixel(100, 40) == 0x0000U);
+    REQUIRE(pixel(101, 40) == 0x7FFFU);
+  }
+
+  SECTION("blanking: stale clear bit shows one dot of a blanked write") {
+    scene();
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, /*now=*/10);
+    BusWrite(snes, 0x7E0000, 0x0F, dot_cycle - 8U);
+    BusWrite(snes, sppu::regs::kInidisp, 0x8F, dot_cycle);
+    ppu.CatchUpTo(dot_cycle + 12U);
+    REQUIRE(pixel(100, 40) == 0x7FFFU);
+    REQUIRE(pixel(101, 40) == 0x0000U);
+  }
+}
+
 TEST_CASE("SETINI bit 2 decodes overscan flag", "[unit][ppu]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();

@@ -99,6 +99,8 @@ void Ppu::Reset() {
   // blank and ramp brightness in their init code.
   forced_blank_ = true;
   brightness_ = 0;
+  inidisp_window_open_ = false;
+  inidisp_window_glitch_ = 0;
   overscan_ = false;
 
   bg_mode_ = 0;
@@ -510,7 +512,12 @@ void Ppu::WriteRegister(uint32_t offset, uint8_t data, TimeMasterT current_time)
   // (`forced_blank_`, latches, etc.) only updates when the pending-write log
   // replays during CatchUpTo or a register read.
   shadow_[static_cast<std::size_t>(reg - sppu::regs::kBase)] = data;
-  (void)EnqueueWrite(reg, data, current_time);
+  // INIDISP latches the data bus one clock early: the byte driven by the
+  // preceding bus cycle is what the PPU sees first. SystemBus updates its
+  // latch after WriteRegister returns, so the value read here is that byte.
+  const uint8_t prior_bus_data =
+      (reg == sppu::regs::kInidisp && snes_->system_bus != nullptr) ? snes_->system_bus->GetDataBusValue() : 0xFFU;
+  (void)EnqueueWrite(reg, data, current_time, prior_bus_data);
 }
 
 FrameBufferView Ppu::BuildFrontView() const {
@@ -526,7 +533,7 @@ FrameBufferView Ppu::BuildFrontView() const {
           sppu::regs::kFrameBufferWidth};
 }
 
-bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle) {
+bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data) {
   if (pending_writes_count_ >= kPendingWriteLogSize) {
     // Soft-limit flush: the log filled without any intervening read/catch-up
     // draining it. Apply everything synchronously up to the new entry's
@@ -537,7 +544,7 @@ bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle) {
     // not the hot path.
     DrainPendingWritesUpTo(cycle);
   }
-  (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data};
+  (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data, prior_bus_data};
   return true;
 }
 
@@ -551,7 +558,7 @@ void Ppu::DrainPendingWritesUpTo(TimeMasterT cutoff) {
     if (entry.cycle > cutoff) {
       break;
     }
-    ReplayWrite(entry.offset, entry.data, entry.cycle);
+    ReplayWrite(entry.offset, entry.data, entry.cycle, entry.prior_bus_data);
     ++pending_writes_cursor_;
   }
   if (pending_writes_cursor_ == pending_writes_count_) {
@@ -1014,8 +1021,16 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
       (force_overscan_draw_ || overscan_) ? sppu::regs::kVisibleVEnd239 : sppu::regs::kVisibleVEnd224;
   const bool in_visible_v = (v >= sppu::regs::kVisibleVStartNtsc && v < v_end);
 
+  // The render path sees an open early-read window instead of the register
+  // value, and the window covers exactly this dot.
+  const bool blank_now =
+      inidisp_window_open_ ? (inidisp_window_glitch_ & sppu::regs::kInidispForcedBlankMask) != 0U : forced_blank_;
+  const uint8_t brightness_now = inidisp_window_open_
+                                     ? static_cast<uint8_t>(inidisp_window_glitch_ & sppu::regs::kInidispBrightnessMask)
+                                     : brightness_;
+
   uint16_t color = 0;
-  if (in_visible_h && in_visible_v && !forced_blank_) {
+  if (in_visible_h && in_visible_v && !blank_now) {
     const uint32_t screen_x = h - sppu::regs::kVisibleHStart;
     const uint32_t screen_y = v - sppu::regs::kVisibleVStartNtsc;
 
@@ -1041,10 +1056,13 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     const ResolvedScreens screens = ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
-    color = BrightnessScale(composed, brightness_);
+    color = BrightnessScale(composed, brightness_now);
   }
   // Outside the visible window and under forced-blank, the PPU drives black.
   (*back_buffer_)[static_cast<std::size_t>(v) * sppu::regs::kFrameBufferWidth + h] = color;
+
+  // The early-read window lasts one dot; every later pixel uses the register.
+  inidisp_window_open_ = false;
 }
 
 void Ppu::OnEndOfFrame() {
@@ -1052,7 +1070,22 @@ void Ppu::OnEndOfFrame() {
   snes_->FireFrameReady(BuildFrontView());
 }
 
-void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle) {
+void Ppu::ApplyInidisp(uint8_t value, TimeMasterT cycle) {
+  const bool old_blank = forced_blank_;
+  const uint8_t old_brightness = brightness_;
+  forced_blank_ = (value & sppu::regs::kInidispForcedBlankMask) != 0U;
+  brightness_ = value & sppu::regs::kInidispBrightnessMask;
+  if (old_blank != forced_blank_) {
+    events::Emit(snes_->GetEmuEventSink(), cycle, CursorHv(), EmuEventKind::kPpuForcedBlankChange, old_blank,
+                 forced_blank_);
+  }
+  if (old_brightness != brightness_) {
+    events::Emit(snes_->GetEmuEventSink(), cycle, CursorHv(), EmuEventKind::kPpuBrightnessChange, old_brightness,
+                 brightness_);
+  }
+}
+
+void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data) {
   // Consume prior OBJ operations before changing an input they sample.
   // Main/sub enables, windows, CGRAM and color math remain live at emission.
   switch (offset) {
@@ -1065,17 +1098,15 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle) {
   }
   switch (offset) {
     case sppu::regs::kInidisp: {
-      const bool old_blank = forced_blank_;
-      const uint8_t old_brightness = brightness_;
-      forced_blank_ = (data & sppu::regs::kInidispForcedBlankMask) != 0U;
-      brightness_ = data & sppu::regs::kInidispBrightnessMask;
-      if (old_blank != forced_blank_) {
-        events::Emit(snes_->GetEmuEventSink(), cycle, CursorHv(), EmuEventKind::kPpuForcedBlankChange, old_blank,
-                     forced_blank_);
-      }
-      if (old_brightness != brightness_) {
-        events::Emit(snes_->GetEmuEventSink(), cycle, CursorHv(), EmuEventKind::kPpuBrightnessChange, old_brightness,
-                     brightness_);
+      ApplyInidisp(data, cycle);
+      // Early-read window: if the preceding bus cycle drove different bits 7
+      // or 3-0, this write's first dot renders from that byte and settles on
+      // `data` afterwards. Only composition sees the override; the register,
+      // its events, and the OBJ pipeline gates all take `data` immediately.
+      constexpr uint8_t kLatchMask = sppu::regs::kInidispForcedBlankMask | sppu::regs::kInidispBrightnessMask;
+      if ((prior_bus_data & kLatchMask) != (data & kLatchMask)) {
+        inidisp_window_open_ = true;
+        inidisp_window_glitch_ = static_cast<uint8_t>(prior_bus_data & kLatchMask);
       }
       break;
     }

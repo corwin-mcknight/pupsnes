@@ -33,6 +33,9 @@ struct PpuPokeLogEntry {
   TimeMasterT cycle;
   uint16_t offset;  // PPU register address in $2100-$213F.
   uint8_t data;
+  // Data-bus byte driven by the preceding bus cycle. INIDISP's early-read
+  // window latches this instead of `data` for the write's first dot.
+  uint8_t prior_bus_data = 0xFF;
 };
 
 // H/V-blank status bits surfaced to CPU-side consumers ($4212 HVBJOY today;
@@ -276,7 +279,7 @@ class Ppu : public Device {
 
   // Append a same-clock MMIO write to the pending log. A full log is drained
   // synchronously before appending; the write is retained and returns true.
-  bool EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle);
+  bool EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data = 0xFFU);
 
   // Drain the pending-write log up to `cutoff` (inclusive). Writes at later
   // cycles stay in the log for a later catch-up or register read. Once the
@@ -287,7 +290,10 @@ class Ppu : public Device {
   // only touch the shadow (open-bus ports) are no-ops here because the shadow
   // was updated at enqueue time. `cycle` is the write's original bus cycle,
   // used to timestamp emitted EmuEvents at the architecturally correct time.
-  void ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle);
+  void ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data);
+
+  // Decode INIDISP's force-blank and brightness fields, emitting change events.
+  void ApplyInidisp(uint8_t value, TimeMasterT cycle);
 
   // Frame-end signal handler — re-schedules itself for the next frame boundary.
   void OnFrameEndSignal(TimeMasterT master_time);
@@ -452,6 +458,12 @@ class Ppu : public Device {
   // Decoded INIDISP ($2100). Power-on: forced blank set, brightness 0.
   bool forced_blank_ = true;
   uint8_t brightness_ = 0;
+  // INIDISP early-read window. The PPU latches the data bus one clock before a
+  // write's data cycle, so the preceding bus byte supplies bits 7 and 3-0 for
+  // the write's first dot. The register itself takes the written value
+  // immediately; the window overrides composition for that dot only.
+  bool inidisp_window_open_ = false;
+  uint8_t inidisp_window_glitch_ = 0;
 
   // Decoded BGMODE ($2105) + BGxSC / BGxNBA / BGxOFS / TM. Indices run
   // BG1=0..BG4=3; BG3 supplies offsets rather than pixels in Modes 2/4.
