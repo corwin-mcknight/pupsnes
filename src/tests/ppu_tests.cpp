@@ -1276,7 +1276,6 @@ void WriteTile2bpp(SNES& snes, uint16_t char_word_base, uint16_t char_index, con
 
 TimeMasterT ConfigureIndexedMosaicBg1(SNES& snes, uint8_t mosaic) {
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   for (uint8_t color = 0; color < 16U; ++color) {
     WriteCgramWord(snes, color, color, now);
@@ -1288,6 +1287,7 @@ TimeMasterT ConfigureIndexedMosaicBg1(SNES& snes, uint8_t mosaic) {
   }
   WriteTile4bpp(snes, 0x1000U, 0U, tile, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -1304,7 +1304,6 @@ struct OffsetFixture {
 
   explicit OffsetFixture(uint8_t bgmode) : mode(bgmode & 7U) {
     snes.GetPpu().Reset();
-    Write(sppu::regs::kInidisp, 0x0FU);
     Write(sppu::regs::kVmain, 0x80U);
     Write(sppu::regs::kBgmode, bgmode);
     Write(sppu::regs::kBg1Sc, 0x40U);
@@ -1334,7 +1333,10 @@ struct OffsetFixture {
     for (uint8_t& pixel : pixels) pixel = color;
     Tile(bg, character, pixels);
   }
-  void Render() { snes.GetPpu().CatchUpTo(kFrameEndNtsc); }
+  void Render() {
+    Write(sppu::regs::kInidisp, 0x0FU);
+    snes.GetPpu().CatchUpTo(kFrameEndNtsc);
+  }
   uint16_t Pixel(uint32_t x, uint32_t y = 0) {
     const FrameBufferView view = snes.GetPpu().BuildFrontView();
     return view.pixels[y * view.stride + x];
@@ -1343,14 +1345,99 @@ struct OffsetFixture {
 
 }  // namespace
 
+TEST_CASE("VRAM ports advance raw VMADD while rendering blocks memory and refills", "[unit][ppu][vram]") {
+  for (bool high : {false, true}) {
+    CAPTURE(high);
+    SNES snes;
+    Ppu& ppu = snes.GetPpu();
+    ppu.Reset();
+    TimeMasterT now = 0;
+    BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
+    WriteVramWord(snes, 0x011DU, 0xBBAAU, now);
+    // Rotate the low byte of $81A3 to $1D. Bit 15 aliases in VRAM only.
+    BusWrite(snes, sppu::regs::kVmain, high ? 0x85U : 0x05U, now++);
+    SetVramAddress(snes, 0x81A3U, now);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
+    now = 1600U;
+    const auto first = high ? sppu::regs::kRdVramL : sppu::regs::kRdVramH;
+    const auto second = high ? sppu::regs::kRdVramH : sppu::regs::kRdVramL;
+    REQUIRE(BusRead(snes, first, now++).data == (high ? 0xAAU : 0xBBU));
+    REQUIRE(ppu.GetVmadd() == 0x81A3U);
+    REQUIRE(BusRead(snes, second, now++).data == (high ? 0xBBU : 0xAAU));
+    REQUIRE(ppu.GetVmadd() == 0x81C3U);
+    REQUIRE(ppu.GetVramPrefetch() == 0U);  // Deterministic invalid refill.
+
+    for (TimeMasterT t : {1700U, 2564U}) {  // Active display, then HBlank.
+      now = t;
+      SetVramAddress(snes, 0x81A3U, now);
+      BusWrite(snes, high ? sppu::regs::kVmDataL : sppu::regs::kVmDataH, 0x11U, now++);
+      BusWrite(snes, high ? sppu::regs::kVmDataH : sppu::regs::kVmDataL, 0x22U, now++);
+      REQUIRE(BusRead(snes, first, now++).data == 0U);
+      REQUIRE(ppu.GetVmadd() == 0x81C3U);
+    }
+    BusWrite(snes, sppu::regs::kInidisp, 0x8FU, now++);
+    SetVramAddress(snes, 0x81A3U, now);
+    REQUIRE(BusRead(snes, first, now++).data == (high ? 0xAAU : 0xBBU));
+    REQUIRE(ppu.GetVramPrefetch() == 0xBBAAU);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
+    BusWrite(snes, sppu::regs::kVmAddL, 0xA3U, now++);
+    REQUIRE(BusRead(snes, first, now++).data == 0U);
+  }
+}
+
+TEST_CASE("A full replay log preserves VBlank writes and prefetch across frame wrap", "[unit][ppu][vram]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+  ppu.Reset();
+  constexpr TimeMasterT start = 225U * 1364U;
+  constexpr TimeMasterT end = 262U * 1364U;
+  BusWrite(snes, sppu::regs::kInidisp, 15U, 0U);
+  // Default increment is on low, so all high writes address word zero.
+  for (uint32_t i = 1; i < 16383U; ++i) BusWrite(snes, sppu::regs::kVmDataH, 0x11U, i);
+  BusWrite(snes, sppu::regs::kVmDataH, 0xAAU, start + 100U);
+  REQUIRE(ppu.GetPendingWriteCount() == 16384U);
+  BusWrite(snes, sppu::regs::kVmAddH, 0U, end - 1U);  // Forces the log flush.
+  REQUIRE(BusRead(snes, sppu::regs::kRdVramH, end + 8U).data == 0xAAU);
+  BusWrite(snes, sppu::regs::kVmAddH, 0U, end + 16U);
+  REQUIRE(BusRead(snes, sppu::regs::kRdVramH, end + 24U).data == 0U);
+}
+
+TEST_CASE("VRAM access follows bus time across VBlank and frame wrap", "[unit][ppu][vram]") {
+  for (bool overscan : {false, true}) {
+    for (bool split : {false, true}) {
+      CAPTURE(overscan, split);
+      SNES snes;
+      Ppu& ppu = snes.GetPpu();
+      ppu.Reset();
+      const TimeMasterT start = (overscan ? 240U : 225U) * 1364U;
+      constexpr TimeMasterT end = 262U * 1364U;
+      BusWrite(snes, sppu::regs::kSetini, overscan ? 4U : 0U, 0U);
+      BusWrite(snes, sppu::regs::kInidisp, 15U, 1U);
+      BusWrite(snes, sppu::regs::kVmDataL, 0x11U, start - 1U);
+      if (split) ppu.CatchUpTo(start - 1U);
+      BusWrite(snes, sppu::regs::kVmDataL, 0x22U, start);
+      if (split) ppu.CatchUpTo(start + 2U);
+      BusWrite(snes, sppu::regs::kVmDataL, 0x33U, end - 1U);
+      if (split) ppu.CatchUpTo(end);
+      BusWrite(snes, sppu::regs::kVmDataL, 0x44U, end);
+      BusWrite(snes, sppu::regs::kInidisp, 0x8FU, end + 1U);
+      (void)BusRead(snes, sppu::regs::kStat77, end + 2U);
+      REQUIRE(ppu.GetVmadd() == 4U);
+      BusWrite(snes, sppu::regs::kVmAddL, 0U, end + 3U);
+      TimeMasterT now = end + 4U;
+      for (uint8_t expected : std::array<uint8_t, 5>{0, 0, 0x22, 0x33, 0}) {
+        REQUIRE(BusRead(snes, sppu::regs::kRdVramL, now++).data == expected);
+      }
+    }
+  }
+}
+
 TEST_CASE("Mode 1 BG1 4bpp tile renders to the framebuffer with palette colors", "[unit][ppu]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
 
-  // Drop forced blank, full brightness so BrightnessScale is identity.
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   // VMAIN: word increment (+1), no translation, increment after VMDATAH.
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
 
@@ -1369,6 +1456,7 @@ TEST_CASE("Mode 1 BG1 4bpp tile renders to the framebuffer with palette colors",
 
   // Tilemap entry (0,0): char 0, palette 0, no flip, no priority.
   WriteVramWord(snes, /*word_addr=*/0x0000U, /*value=*/0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   // BGMODE=1, BG1 8x8. BG1SC: tilemap base 0x0000, layout 32x32.
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
@@ -1405,7 +1493,6 @@ TEST_CASE("Mode 3 BG1 decodes all eight planes with 64-byte strides and ignores 
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   for (uint16_t color = 1; color <= 0x80U; color <<= 1U) {
@@ -1431,6 +1518,7 @@ TEST_CASE("Mode 3 BG1 decodes all eight planes with 64-byte strides and ignores 
   WriteTile8bpp(snes, 0x1000U, 1U, adjacent, now);
   WriteVramWord(snes, 0x0001U, 0x1C01U, now);  // Adjacent character, palette 7.
   WriteVramWord(snes, 0x0002U, 0x1400U, now);  // Same first character, palette 5.
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -1454,7 +1542,6 @@ TEST_CASE("Mode 3 BG1 direct color combines pixel and tile palette bits without 
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 0xE3U, 0x1234U, now);
@@ -1470,6 +1557,7 @@ TEST_CASE("Mode 3 BG1 direct color combines pixel and tile palette bits without 
   for (uint16_t entry = 0; entry < 5U; ++entry) {
     WriteVramWord(snes, static_cast<uint16_t>(entry + 1U), static_cast<uint16_t>(kPalettes[entry] << 10U), now);
   }
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -1593,7 +1681,6 @@ TEST_CASE("Mode 3 has no BG3 or BG4 on either screen", "[unit][ppu][mode3]") {
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 1U, now);
   for (uint8_t index : {uint8_t{1}, uint8_t{2}, uint8_t{0x41}, uint8_t{0x62}}) {
@@ -1606,6 +1693,7 @@ TEST_CASE("Mode 3 has no BG3 or BG4 on either screen", "[unit][ppu][mode3]") {
   WriteTile2bpp(snes, 0x4000U, 0U, bg4, now);
   WriteVramWord(snes, 0x0800U, 0x2000U, now);
   WriteVramWord(snes, 0x0C00U, 0x2000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBg3Sc, 0x08U, now++);
   BusWrite(snes, sppu::regs::kBg4Sc, 0x0CU, now++);
   BusWrite(snes, sppu::regs::kBg34Nba, 0x43U, now++);
@@ -1627,7 +1715,6 @@ TEST_CASE("Mode 3 16x16 flips and fine scroll preserve subtiles across character
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   for (uint16_t color = 0x80U; color < 0xC0U; ++color) {
     WriteCgramWord(snes, static_cast<uint8_t>(color), color, now);
@@ -1648,6 +1735,7 @@ TEST_CASE("Mode 3 16x16 flips and fine scroll preserve subtiles across character
   WriteVramWord(snes, 0x3001U, 0x43FFU, now);  // H flip.
   WriteVramWord(snes, 0x3002U, 0x83FFU, now);  // V flip.
   WriteVramWord(snes, 0x3003U, 0xC3FFU, now);  // Both flips.
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBgmode, 0x13U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x30U, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
@@ -1678,7 +1766,6 @@ TEST_CASE("Mode 3 scroll crosses both 64x64 map seams with tilemap VRAM wrap", "
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   constexpr uint8_t kIndices[] = {0x11U, 0x22U, 0x44U, 0x88U};
   constexpr uint16_t kColors[] = {0x001FU, 0x03E0U, 0x7C00U, 0x7FFFU};
@@ -1694,6 +1781,7 @@ TEST_CASE("Mode 3 scroll crosses both 64x64 map seams with tilemap VRAM wrap", "
   WriteVramWord(snes, 0x83E0U, 1U, now);
   WriteVramWord(snes, 0x841FU, 2U, now);
   WriteVramWord(snes, 0x8800U, 3U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x7FU, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x02U, now++);
@@ -1719,7 +1807,6 @@ TEST_CASE("Mode 3 direct color on either screen composes with layer and color wi
     Ppu& ppu = snes.GetPpu();
     ppu.Reset();
     TimeMasterT now = 1;
-    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
     WriteCgramWord(snes, 0U, 1U, now);
     WriteCgramWord(snes, 0x49U, 0x7FFFU, now);  // Must not supply the BG1 color.
@@ -1731,6 +1818,7 @@ TEST_CASE("Mode 3 direct color on either screen composes with layer and color wi
     WriteTile4bpp(snes, 0x3000U, 0U, bg2, now);
     WriteVramWord(snes, 0x0000U, 0x1C00U, now);  // Direct BG1: R=6, G=6, B=12.
     WriteVramWord(snes, 0x0400U, 0x0C00U, now);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
     BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
     BusWrite(snes, sppu::regs::kBg2Sc, 0x04U, now++);
@@ -1764,7 +1852,6 @@ TEST_CASE("Mode 3 mosaic repeats eight-bit source pixels without leaking adjacen
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   uint8_t tile[64];
   for (uint8_t& pixel : tile) pixel = 0xFFU;
@@ -1775,6 +1862,7 @@ TEST_CASE("Mode 3 mosaic repeats eight-bit source pixels without leaking adjacen
   WriteTile8bpp(snes, 0x1000U, 0U, tile, now);
   WriteVramWord(snes, 0x0000U, 0x0C00U, now);  // Palette 3.
   WriteVramWord(snes, 0x0001U, 0x1000U, now);  // Same character, palette 4.
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
@@ -1802,7 +1890,6 @@ TEST_CASE("Mode 3 replays BGMODE and CGWSEL changes within a cached tile row", "
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0x5DU, 0x001FU, now);  // Mode 1 palette 5, index 13.
   WriteCgramWord(snes, 0xE3U, 0x03E0U, now);  // Mode 3 indexed.
@@ -1814,6 +1901,7 @@ TEST_CASE("Mode 3 replays BGMODE and CGWSEL changes within a cached tile row", "
   WriteTile4bpp(snes, 0x1000U, 1U, four_bit, now);
   WriteTile8bpp(snes, 0x1000U, 1U, eight_bit, now);
   WriteVramWord(snes, 0x0000U, 0x1401U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
@@ -2136,16 +2224,21 @@ TEST_CASE("Queued BG3 writes update both offset backgrounds inside the current s
   f.Write(sppu::regs::kCgwsel, 2U);
   f.Write(sppu::regs::kCgadsub, 1U);
   REQUIRE(f.now < 1452U);
+  f.Write(sppu::regs::kInidisp, 0x0FU);
   f.now = 1452U + 12U * 4U;
   SECTION("BG3SC changes the offset table") { f.Write(sppu::regs::kBg3Sc, 0x54U); }
   SECTION("BG3HOFS changes the offset column") { f.Scroll(sppu::regs::kBg3Hofs, 8U); }
   SECTION("BG3VOFS changes the offset rows") { f.Scroll(sppu::regs::kBg3Vofs, 16U); }
-  SECTION("VRAM writes change the offset word") { WriteVramWord(f.snes, 0x5020U, 0x6008U, f.now); }
-  f.Render();
+  uint16_t expected = 0x0084U;
+  SECTION("active VRAM writes leave the offset word intact") {
+    WriteVramWord(f.snes, 0x5020U, 0x6008U, f.now);
+    expected = 0x0021U;
+  }
+  f.snes.GetPpu().CatchUpTo(kFrameEndNtsc);
   REQUIRE(f.Pixel(8U) == 0x0021U);
   REQUIRE(f.Pixel(11U) == 0x0021U);  // Already-emitted main and sub pixels survive.
-  REQUIRE(f.Pixel(13U) == 0x0084U);
-  REQUIRE(f.Pixel(15U) == 0x0084U);
+  REQUIRE(f.Pixel(13U) == expected);
+  REQUIRE(f.Pixel(15U) == expected);
 }
 
 TEST_CASE("Offset modes apply mosaic source coordinates before choosing the BG3 offset column", "[unit][ppu][opt]") {
@@ -2326,7 +2419,6 @@ TEST_CASE("Mode 1 BG1 hflip + vflip mirror the 8x8 tile pattern", "[unit][ppu]")
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);  // red
@@ -2342,6 +2434,7 @@ TEST_CASE("Mode 1 BG1 hflip + vflip mirror the 8x8 tile pattern", "[unit][ppu]")
 
   // Tilemap (0,0) = char 0, hflip + vflip set (bits 14, 15).
   WriteVramWord(snes, 0x0000U, 0xC000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -2368,7 +2461,6 @@ TEST_CASE("Mode 1 BG1 16x16 tile picks the right 8x8 sub-tile", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);  // red    (TL filler)
@@ -2389,6 +2481,7 @@ TEST_CASE("Mode 1 BG1 16x16 tile picks the right 8x8 sub-tile", "[unit][ppu]") {
 
   // Tilemap (0,0) = char 0, no flip.
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   // BGMODE=1, BG1 16x16 tile size (bit 4 set).
   BusWrite(snes, sppu::regs::kBgmode, static_cast<uint8_t>(0x01U | sppu::regs::kBgmodeBg1TileSizeMask), now++);
@@ -2423,7 +2516,6 @@ TEST_CASE("Mode 1 64x32 layout fetches second tilemap screen past the seam", "[u
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);  // red    (tile 0)
@@ -2444,6 +2536,7 @@ TEST_CASE("Mode 1 64x32 layout fetches second tilemap screen past the seam", "[u
     WriteVramWord(snes, static_cast<uint16_t>(0x0000U + c), 0x0000U, now);  // char 0
     WriteVramWord(snes, static_cast<uint16_t>(0x0400U + c), 0x0001U, now);  // char 1
   }
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   // BGMODE=1, BG1 8x8.
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
@@ -2534,7 +2627,6 @@ TEST_CASE("Mode 1 BG3 priority bit sends BG3 prio-1 above BG1 prio-1", "[unit][p
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);   // red    (BG1)
@@ -2558,6 +2650,7 @@ TEST_CASE("Mode 1 BG3 priority bit sends BG3 prio-1 above BG1 prio-1", "[unit][p
   // BG3 tilemap at word 0x3400 — char 0, palette 4, priority=1.
   // palette_group field = bits 10..12 = 4 → 4 << 10 = 0x1000.
   WriteVramWord(snes, 0x3400U, static_cast<uint16_t>(0x2000U | 0x1000U), now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   // BGMODE=1, BG3 priority bit set.
   BusWrite(snes, sppu::regs::kBgmode, static_cast<uint8_t>(0x01U | sppu::regs::kBgmodeBg3PriorityMask), now++);
@@ -2594,7 +2687,6 @@ TEST_CASE("Mode 1 TM mask disables BG1, exposes BG2 contribution", "[unit][ppu]"
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);  // red   (BG1)
@@ -2612,6 +2704,7 @@ TEST_CASE("Mode 1 TM mask disables BG1, exposes BG2 contribution", "[unit][ppu]"
   WriteVramWord(snes, 0x3000U, 0x0000U, now);
   // BG2 tilemap at word 0x3400, char 0 priority 0.
   WriteVramWord(snes, 0x3400U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x30U, now++);  // 0x3000 word base
@@ -2639,7 +2732,6 @@ TEST_CASE("Mode 1 transparent BG pixels fall through to backdrop", "[unit][ppu]"
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x7C1FU, now);  // backdrop = magenta
   WriteCgramWord(snes, 1U, 0x001FU, now);  // (unused) red
@@ -2648,6 +2740,7 @@ TEST_CASE("Mode 1 transparent BG pixels fall through to backdrop", "[unit][ppu]"
   uint8_t empty[64] = {};
   WriteTile4bpp(snes, 0x1000U, 0, empty, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -2672,7 +2765,6 @@ TEST_CASE("Mode 0 BG1 2bpp tile uses CGRAM region 0", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);  // backdrop
   WriteCgramWord(snes, 1U, 0x001FU, now);  // BG1 color 1 = red
@@ -2682,6 +2774,7 @@ TEST_CASE("Mode 0 BG1 2bpp tile uses CGRAM region 0", "[unit][ppu]") {
   for (uint16_t i = 0; i < 64; ++i) solid_1[i] = 1U;
   WriteTile2bpp(snes, 0x1000U, 0, solid_1, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);  // tilemap (0,0)=char 0
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -2703,7 +2796,6 @@ TEST_CASE("Mode 0 BG2 reads palette from CGRAM region +32", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   // BG2 base = 32. Color 1 in palette group 0 lives at CGRAM[33].
@@ -2715,6 +2807,7 @@ TEST_CASE("Mode 0 BG2 reads palette from CGRAM region +32", "[unit][ppu]") {
   WriteTile2bpp(snes, 0x2000U, 0, solid_1, now);
   // BG2 tilemap at word 0x0400.
   WriteVramWord(snes, 0x0400U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg2Sc, 0x04U, now++);                            // tilemap base 0x0400
@@ -2736,7 +2829,6 @@ TEST_CASE("Mode 0 BG3 reads palette from CGRAM region +64", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 65U, 0x7C00U, now);  // BG3 color 1 = blue at CGRAM[64+1]
@@ -2745,6 +2837,7 @@ TEST_CASE("Mode 0 BG3 reads palette from CGRAM region +64", "[unit][ppu]") {
   for (uint16_t i = 0; i < 64; ++i) solid_1[i] = 1U;
   WriteTile2bpp(snes, 0x3000U, 0, solid_1, now);
   WriteVramWord(snes, 0x0800U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg3Sc, 0x08U, now++);                       // tilemap base 0x0800
@@ -2766,7 +2859,6 @@ TEST_CASE("Mode 0 BG4 reads palette from CGRAM region +96", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 97U, 0x7FFFU, now);  // BG4 color 1 = white at CGRAM[96+1]
@@ -2775,6 +2867,7 @@ TEST_CASE("Mode 0 BG4 reads palette from CGRAM region +96", "[unit][ppu]") {
   for (uint16_t i = 0; i < 64; ++i) solid_1[i] = 1U;
   WriteTile2bpp(snes, 0x4000U, 0, solid_1, now);
   WriteVramWord(snes, 0x0C00U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg4Sc, 0x0CU, now++);                            // tilemap base 0x0C00
@@ -2796,7 +2889,6 @@ TEST_CASE("Mode 0 priority: BG2 prio-1 wins over BG1 prio-0", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);   // BG1 color 1 = red
@@ -2811,6 +2903,7 @@ TEST_CASE("Mode 0 priority: BG2 prio-1 wins over BG1 prio-0", "[unit][ppu]") {
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
   // BG2 tilemap at 0x0400, char 0, priority 1.
   WriteVramWord(snes, 0x0400U, 0x2000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -2836,7 +2929,6 @@ TEST_CASE("Mode 0 priority: BG1 prio-0 wins over BG2 prio-0", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);   // BG1 red
@@ -2848,6 +2940,7 @@ TEST_CASE("Mode 0 priority: BG1 prio-0 wins over BG2 prio-0", "[unit][ppu]") {
   WriteTile2bpp(snes, 0x2000U, 0, solid_1, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);  // BG1 prio 0
   WriteVramWord(snes, 0x0400U, 0x0000U, now);  // BG2 prio 0
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -2871,7 +2964,6 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x03E0U, now);  // backdrop = green
   WriteCgramWord(snes, 1U, 0x001FU, now);  // (would-be BG color)
@@ -2880,6 +2972,7 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   for (uint16_t i = 0; i < 64; ++i) solid_red[i] = 1U;
   WriteTile4bpp(snes, 0x1000U, 0, solid_red, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   // BGMODE = 5 (hires mode, not yet implemented).
   BusWrite(snes, sppu::regs::kBgmode, 0x05U, now++);
@@ -3349,7 +3442,6 @@ TEST_CASE("Sub-screen BG2 pixel is the math source when CGWSEL.1 is set", "[unit
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   // CGRAM[0] = black backdrop. CGRAM[1] = bright green (BG2 palette 0 colour 1).
   WriteCgramWord(snes, 0U, 0x0000U, now);
@@ -3361,6 +3453,7 @@ TEST_CASE("Sub-screen BG2 pixel is the math source when CGWSEL.1 is set", "[unit
   WriteTile4bpp(snes, /*char_word_base=*/0x2000U, /*char_index=*/0, tile, now);
   // BG2 tilemap entry (0,0) → char 0, palette 0, no flip.
   WriteVramWord(snes, /*word_addr=*/0x1000U, /*value=*/0x0000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   // BG2SC: tilemap base $1000 words = data byte $10 << 2 = $40; layout 32x32.
   BusWrite(snes, sppu::regs::kBg2Sc, 0x40U, now++);
   // BG12NBA high nibble = BG2 char base = 2 → $2000 words.
@@ -3392,7 +3485,6 @@ TEST_CASE("Main and sub screens independently resolve shared BG pixels across pr
     Ppu& ppu = snes.GetPpu();
     ppu.Reset();
     TimeMasterT now = 1;
-    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
     WriteCgramWord(snes, 0U, 1U, now);  // Main backdrop: red 1.
 
@@ -3420,6 +3512,7 @@ TEST_CASE("Main and sub screens independently resolve shared BG pixels across pr
       }
       BusWrite(snes, static_cast<uint16_t>(sppu::regs::kBg1Sc + bg), static_cast<uint8_t>(bg * 4U), now++);
     }
+    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kBg12Nba, 0x21U, now++);
     BusWrite(snes, sppu::regs::kBg34Nba, 0x03U, now++);
     BusWrite(snes, sppu::regs::kBgmode, mode, now++);
@@ -3467,7 +3560,6 @@ TEST_CASE("Decoded BG rows preserve every color lane and horizontal flip", "[uni
       ppu.Reset();
       TimeMasterT now = 1;
       BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
-      BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
       for (uint8_t color = 0; color < color_count; ++color) WriteCgramWord(snes, color, color, now);
       uint8_t tile[64];
       for (uint32_t pixel = 0; pixel < 64; ++pixel) {
@@ -3480,6 +3572,7 @@ TEST_CASE("Decoded BG rows preserve every color lane and horizontal flip", "[uni
       }
       WriteVramWord(snes, 0U, 0U, now);
       WriteVramWord(snes, 1U, 0x4000U, now);  // Same tile, horizontally flipped.
+      BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
       BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
       BusWrite(snes, sppu::regs::kBgmode, bpp == 2U ? 0U : 1U, now++);
       BusWrite(snes, sppu::regs::kTm, 1U, now++);
@@ -3570,7 +3663,6 @@ TEST_CASE("CGADSUB layer mask gates math per-layer", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);  // backdrop = black
   WriteCgramWord(snes, 1U, 0x7C00U, now);  // BG1 palette 0 colour 1 = blue
@@ -3578,6 +3670,7 @@ TEST_CASE("CGADSUB layer mask gates math per-layer", "[unit][ppu]") {
   uint8_t tile[64] = {};
   tile[0] = 1U;
   WriteTile4bpp(snes, /*char_word_base=*/0x1000U, /*char_index=*/0, tile, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);  // low nibble = BG1 base = 1 ($1000 words)
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmBg1Mask, now++);
@@ -3692,14 +3785,13 @@ TEST_CASE("Mid-line VRAM write to BG1 tile data propagates to subsequent pixels"
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);  // backdrop = black
   WriteCgramWord(snes, 1U, 0x001FU, now);  // BG1 palette idx 1 = red
   WriteCgramWord(snes, 3U, 0x7C00U, now);  // BG1 palette idx 3 = blue
 
   // Tile 0 starts as solid color-index 1 (red): plane 0 = 0xFF, planes 1/2/3
-  // = 0 on every row. The mid-line write below flips plane 1, row 0 to 0xFF,
+  // = 0 on every row. The blanking-time write sets bits in plane 1, row 0,
   // promoting that row's pixels to color-index 3 (blue).
   uint8_t tile_red[64];
   for (uint16_t i = 0; i < 64; ++i) tile_red[i] = 1U;
@@ -3710,6 +3802,7 @@ TEST_CASE("Mid-line VRAM write to BG1 tile data propagates to subsequent pixels"
   // Park VMADDR at word 0x1000 so the mid-line VMDATAH write targets byte
   // 0x2001 (plane-1, row-0) directly — no need to re-set the address mid-line.
   SetVramAddress(snes, 0x1000U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -3730,23 +3823,22 @@ TEST_CASE("Mid-line VRAM write to BG1 tile data propagates to subsequent pixels"
   // 1*1364 + (27 - 0 + 1)*4 = 1476 (each pre-long dot costs 4 mcyc).
   ppu.CatchUpTo(1476U);
 
-  // Mid-line: one VMDATAH write. With VMAIN.7=1 it lands on byte 0x2001 of
-  // VRAM = plane-1 of tile-0, row-0. Pixel color becomes p0=1, p1=1 → idx 3.
-  TimeMasterT mid = 1477U;
-  BusWrite(snes, sppu::regs::kVmDataH, 0xFFU, mid++);
+  // Set the low four bits of plane 1. The byte also matches the unblank
+  // value on the bus, avoiding a stale blank bit on pixel 7.
+  bool upload = false;
+  SECTION("active display blocks the write") {}
+  SECTION("forced blank permits the write") { upload = true; }
+  if (upload) BusWrite(snes, sppu::regs::kInidisp, 0x8FU, 1476U);
+  BusWrite(snes, sppu::regs::kVmDataH, 0x0FU, 1477U);
+  if (upload) BusWrite(snes, sppu::regs::kInidisp, 0x0FU, 1480U);
 
   ppu.CatchUpTo(kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
-
-  // Pixels rendered before the VRAM write keep the red color.
-  REQUIRE(view.pixels[0U * view.stride + 0U] == kExpectedRed);
-  REQUIRE(view.pixels[0U * view.stride + 5U] == kExpectedRed);
-  // The write lands inside pixel 6's dot; it first takes effect at pixel 7.
-  REQUIRE(view.pixels[0U * view.stride + 6U] == kExpectedRed);
-  // Pixel rendered after the VRAM write reads the new plane bytes → blue.
-  // (Same tile_x as screen_x=5 — both inside tile 0 — so this only passes
-  // when the cache notices the VMDATA invalidation.)
-  REQUIRE(view.pixels[0U * view.stride + 7U] == kExpectedBlue);
+  REQUIRE(view.pixels[0] == kExpectedRed);
+  REQUIRE(view.pixels[5] == kExpectedRed);
+  if (!upload) REQUIRE(view.pixels[6] == kExpectedRed);
+  // Still in the same tile. Only an accepted write changes the cached row.
+  REQUIRE(view.pixels[7] == (upload ? kExpectedBlue : kExpectedRed));
 }
 
 TEST_CASE("OBJ list latched per scanline — mid-line OAM write does not unrender sprite", "[unit][ppu]") {
@@ -3823,7 +3915,6 @@ struct Mode7Fixture {
     for (uint16_t i = 0; i < 256; ++i) WriteCgramWord(snes, static_cast<uint8_t>(i), i, now);
     // Each texel in tile zero has a distinct color; tilemap defaults to zero.
     for (uint16_t i = 0; i < 64; ++i) VramByte(i, true, static_cast<uint8_t>(i + 1U));
-    Write(sppu::regs::kInidisp, 0x0F);
   }
 
   void Write(uint16_t reg, uint8_t value) { BusWrite(snes, reg, value, now++); }
@@ -3837,6 +3928,7 @@ struct Mode7Fixture {
   }
   void Render() {
     REQUIRE(now < 1452U);
+    Write(sppu::regs::kInidisp, 0x0F);
     snes.GetPpu().CatchUpTo(kFrameEndNtsc);
   }
   uint16_t Pixel(uint32_t x, uint32_t y = 0) const {
@@ -4096,12 +4188,13 @@ TEST_CASE("Mode 7 main and sub layers retain distinct color math eligibility", "
   }
 }
 
-TEST_CASE("Mode 7 replays mid-line parameter and VRAM writes at their dot boundary", "[unit][ppu][mode7]") {
+TEST_CASE("Mode 7 replays mid-line scroll but rejects active-display VRAM writes", "[unit][ppu][mode7]") {
   Mode7Fixture f;
   // Preload the shared latch without changing horizontal translation.
   f.Write(sppu::regs::kM7C, 4);
   f.Parameter(sppu::regs::kM7C, 0);
   f.Write(sppu::regs::kM7Y, 4);      // Only the latch matters; identity cancels the center.
+  f.Write(sppu::regs::kInidisp, 0x0F);
   f.snes.GetPpu().CatchUpTo(1476U);  // pixels 0..5 complete.
   f.now = 1477;
   f.Write(sppu::regs::kBg1Hofs, 0);  // one write forms horizontal scroll 4.
@@ -4115,7 +4208,7 @@ TEST_CASE("Mode 7 replays mid-line parameter and VRAM writes at their dot bounda
   REQUIRE(f.Pixel(6) == 15);  // write was inside this dot.
   REQUIRE(f.Pixel(7) == 12);
   REQUIRE(f.Pixel(12) == 9);
-  REQUIRE(f.Pixel(20) == 200);
+  REQUIRE(f.Pixel(20) == 9);  // Active display blocked the texel write.
 }
 
 TEST_CASE("Mode 7 EXTBG renders low priority BG2 and treats index 128 as transparent", "[unit][ppu][mode7]") {
@@ -4430,7 +4523,9 @@ TEST_CASE("Layer windows reveal the next priority layer and preserve its math el
   WindowFixture f;
   f.Write(sppu::regs::kBgmode, 1);
   // BG2 index 2 makes its color distinguishable from BG1 in Mode 1.
+  f.Write(sppu::regs::kInidisp, 0x8F);
   for (uint16_t row = 0; row < 8; ++row) WriteVramWord(f.snes, 0x2000U + row, 0xFF00, f.now);
+  f.Write(sppu::regs::kInidisp, 0x0F);
   WriteCgramWord(f.snes, 2, 20, f.now);
   f.Write(sppu::regs::kTm, 3);
   f.Write(sppu::regs::kTmw, 1);
@@ -5140,31 +5235,52 @@ TEST_CASE("OBJ changes after selection cannot add a sprite to the prepared line"
   REQUIRE(f.Pixel(40, 41) == 1U);
 }
 
-TEST_CASE("OBJ VRAM data is sampled as two words at fetch time", "[unit][ppu][obj-timing]") {
+TEST_CASE("OBJ fetches observe only accepted VRAM uploads preceding the fetch", "[unit][ppu][obj-timing]") {
   ObjLimitFixture f;
   f.Sprite(0, 40);
   f.Start();
-  // Park the write port on the low word of tile 0's first row. These tests
-  // exercise sampling independently of the still-simplified active VRAM port.
   SetVramAddress(f.snes, 0U, f.now);
-  bool before = false;
-  SECTION("write before planes 0 and 1 are fetched") { before = true; }
-  SECTION("write after planes 0 and 1 are fetched") {}
-  f.now = ObjDotTime(40, 272) + (before ? 0U : 1U);
-  f.Write(sppu::regs::kVmDataL, 0U);
+  uint16_t expected = 1U;
+  SECTION("HBlank cannot replace planes 0 and 1 at the fetch") {
+    f.now = ObjDotTime(40, 272);
+    f.Write(sppu::regs::kVmDataL, 0U);
+  }
+  SECTION("HBlank cannot replace planes 2 and 3 at the fetch") {
+    SetVramAddress(f.snes, 8U, f.now);
+    f.now = ObjDotTime(40, 273);
+    f.Write(sppu::regs::kVmDataL, 0xFFU);
+  }
+  SECTION("forced blank upload before or after both words") {
+    bool before = false;
+    SECTION("before") {
+      before = true;
+      expected = 0U;
+    }
+    SECTION("after") {}
+    f.now = ObjDotTime(40, before ? 268U : 276U);
+    f.Write(sppu::regs::kInidisp, 0x8FU);
+    f.Write(sppu::regs::kVmDataL, 0U);
+    f.Write(sppu::regs::kInidisp, 0x0FU);
+  }
   f.Render();
-  REQUIRE(f.Pixel(40) == (before ? 0U : 1U));
+  REQUIRE(f.Pixel(40) == expected);
 }
 
 TEST_CASE("OBJ planes 2 and 3 are sampled one dot after planes 0 and 1", "[unit][ppu][obj-timing]") {
   ObjLimitFixture f;
   f.Sprite(0, 40);
   f.Start();
-  SetVramAddress(f.snes, 8U, f.now);  // Tile 0's planes 2 and 3, first row.
-  f.now = ObjDotTime(40, 273);
-  f.Write(sppu::regs::kVmDataL, 0xFFU);
+  SetVramAddress(f.snes, 8U, f.now);
+  // Synthetic sub-dot ordering tests the fetch fence, not CPU throughput.
+  // The low word was sampled at 272. Replay the blanked upload and
+  // unblank at 273, with bit 7 clear on the bus for the second fetch.
+  f.now = ObjDotTime(40, 272) + 1U;
+  f.Write(sppu::regs::kInidisp, 0x8FU);
+  f.Write(sppu::regs::kVmDataL, 0x0FU);
+  f.Write(sppu::regs::kInidisp, 0x0FU);
   f.Render();
-  REQUIRE(f.Pixel(40) == 5U);  // Original plane 0 plus the newly written plane 2.
+  REQUIRE(f.Pixel(40) == 1U);
+  REQUIRE(f.Pixel(44) == 5U);
 }
 
 TEST_CASE("OBJ fetched rows survive visible-line VRAM and OBSEL changes", "[unit][ppu][obj-timing]") {
