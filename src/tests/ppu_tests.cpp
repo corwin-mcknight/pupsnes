@@ -11,6 +11,7 @@
 
 #include "pupsnes/core/scheduler.h"
 #include "pupsnes/core/snes.h"
+#include "pupsnes/hw/5a22/cpu_mmio.h"
 #include "pupsnes/hw/sppu/ppu.h"
 #include "pupsnes/hw/sppu/ppu_regs.h"
 #include "pupsnes/memory/systembus.h"
@@ -652,6 +653,34 @@ TEST_CASE("OPVCT latches V counter values above 0xFF and exposes bit 8 on 2nd re
   REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 1U).data == 0x00);
   BusWrite(snes, 0x7E0000, 0xFE, kLine256Start + 2U);
   REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 3U).data == 0x01);
+}
+
+TEST_CASE("STAT78 resets both counter read phases while WRIO holds the latch flag high", "[unit][ppu][cpu_mmio]") {
+  SNES snes;
+  snes.SetConsoleModelPending(ConsoleModel::kEarlyThreeChip);
+  snes.Reset();
+
+  // Leave both ports expecting bit 8. The falling edge captures H=$21, V=$03
+  // without restarting either port. Both high reads retain PPU2 bits 7:1.
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, 1).data == 0xFFU);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, 2).data == 0xFFU);
+  TimeMasterT now = 3U * sppu::regs::kNormalLineCycles + 4U * 0x21U;
+  BusWrite(snes, CpuMmio::kWrioOffset, 0x00U, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0xFEU);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xFEU);
+
+  // Each low-gate status read restarts both ports and retains H's bit 5,
+  // even after a CPU write. This model reports PPU2 version 1.
+  for (int pass = 0; pass < 2; ++pass) {
+    REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0x03U);
+    REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x21U);
+    BusWrite(snes, 0x7E0000U, 0x00U, now++);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x61U);
+  }
+
+  BusWrite(snes, CpuMmio::kWrioOffset, 0x80U, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x61U);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x21U);
 }
 
 TEST_CASE("STAT78 read resets both OPHCT and OPVCT 1st/2nd flipflops and clears the latch flag", "[unit][ppu]") {
@@ -2717,8 +2746,12 @@ TEST_CASE("Redirected CGRAM reads share PPU2 with model-specific status across m
     REQUIRE(snes.GetPpu().GetCgadd() == 0);
     REQUIRE(snes.GetPpu().GetCgram()[255] == 0x1234);
     const uint8_t version = model == ConsoleModel::kEarlyThreeChip ? 1 : 3;
-    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1650).data == (0x20 | version));
+    BusWrite(snes, CpuMmio::kWrioOffset, 0, 1645);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1650).data == (0x60 | version));
+    BusWrite(snes, CpuMmio::kWrioOffset, 0x80, 1655);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1656).data == (0x60 | version));
     BusWrite(snes, sppu::regs::kCgData, 0xFF, 1660);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1665).data == (0x20 | version));
     REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1670).data == 0x35);
   }
 }

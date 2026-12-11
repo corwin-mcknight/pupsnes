@@ -569,8 +569,8 @@ class Ppu : public Device {
   // OPHCT/OPVCT latched H/V counters (9-bit) and per-register read-twice
   // flipflops. SLHV ($2137) captures the counters only while WRIO ($4201)
   // bit 7 is high; WRIO's bit-7 falling edge also captures them. Capturing
-  // leaves the read flipflops unchanged. Reading STAT78 ($213F) resets both
-  // flipflops and clears the latch flag (bit 6).
+  // leaves the read flipflops unchanged. Reading STAT78 ($213F) always resets
+  // both flipflops. It clears the latch flag (bit 6) only when WRIO bit 7 is high.
   uint16_t ophct_ = 0;
   uint16_t opvct_ = 0;
   bool ophct_read_high_ = false;
