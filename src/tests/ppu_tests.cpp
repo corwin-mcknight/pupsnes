@@ -11,6 +11,7 @@
 
 #include "pupsnes/core/scheduler.h"
 #include "pupsnes/core/snes.h"
+#include "pupsnes/hw/5a22/cpu_mmio.h"
 #include "pupsnes/hw/sppu/ppu.h"
 #include "pupsnes/hw/sppu/ppu_regs.h"
 #include "pupsnes/memory/systembus.h"
@@ -140,19 +141,27 @@ TEST_CASE("SETINI bit 2 decodes overscan flag", "[unit][ppu]") {
   REQUIRE(ppu.IsOverscan() == false);
 }
 
-TEST_CASE("Write-only PPU ports read as open-bus merged with last bus value", "[unit][ppu]") {
+TEST_CASE("Write-only PPU reads select PPU1 or CPU open bus by address", "[unit][ppu]") {
   SNES snes;
-  Ppu& ppu = snes.GetPpu();
-  ppu.Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kM7A, 0xD6, now++);
+  BusWrite(snes, sppu::regs::kM7A, 0, now++);
+  BusWrite(snes, sppu::regs::kM7B, 1, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kMpyL, now++).data == 0xD6);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
 
-  // Prime the bus latch: a fully-driven write to WRAM leaves 0xA5 on the bus.
-  BusWrite(snes, 0x7E0000, 0xA5, /*now=*/10);
-
-  // Read a write-only port (INIDISP is write-only). PPU returns {0, 0x00}
-  // so the bus merge yields the last latch value, 0xA5.
-  BusFollowResult result = BusRead(snes, sppu::regs::kInidisp, /*now=*/20);
-  REQUIRE(result.outcome == BusPlanOutcome::kInlineComplete);
-  REQUIRE(result.data == 0xA5);
+  constexpr std::array<uint16_t, 18> kPpu1Ports{0x2104, 0x2105, 0x2106, 0x2108, 0x2109, 0x210A, 0x2114, 0x2115, 0x2116,
+                                                0x2118, 0x2119, 0x211A, 0x2124, 0x2125, 0x2126, 0x2128, 0x2129, 0x212A};
+  for (uint16_t reg = 0x2100; reg <= 0x2133; ++reg) {
+    CAPTURE(reg);
+    BusWrite(snes, sppu::regs::kVmain, 0xA5, now++);
+    const bool ppu1 = std::find(kPpu1Ports.begin(), kPpu1Ports.end(), reg) != kPpu1Ports.end();
+    REQUIRE(BusRead(snes, reg, now++).data == (ppu1 ? 0xD6 : 0xA5));
+  }
+  REQUIRE(BusRead(snes, sppu::regs::kStat77, now++).data == 0x11);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kVmain, now++).data == 0x11);
+  REQUIRE(BusRead(snes, sppu::regs::kInidisp, now++).data == 0x11);
 }
 
 TEST_CASE("CGDATA write-twice stores 15-bit word and auto-increments CGADD", "[unit][ppu]") {
@@ -426,20 +435,55 @@ TEST_CASE("STAT77 reset does not inherit a previously seeded PPU1 latch", "[unit
   REQUIRE(BusRead(snes, sppu::regs::kStat77, now++).data == 0x01U);
 }
 
-TEST_CASE("STAT78 surfaces version, PAL=0, field toggle, and open-bus bits", "[unit][ppu]") {
+TEST_CASE("CGRAM, counters and STAT78 share PPU2 across blanking and unrelated bus accesses", "[unit][ppu]") {
   SNES snes;
-  Ppu& ppu = snes.GetPpu();
-  ppu.Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0xA7, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0x15, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0xA7);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  now = 225U * sppu::regs::kNormalLineCycles;
+  BusWrite(snes, sppu::regs::kInidisp, 0x80, now++);
+  (void)BusRead(snes, sppu::regs::kStat77, now++);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xA6);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0x95);
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
+}
 
-  // Same latch priming trick: 0xFF means every open-bus bit surfaces as 1.
-  BusWrite(snes, 0x7E0000, 0xFF, /*now=*/0);
-  BusFollowResult stat = BusRead(snes, sppu::regs::kStat78, /*now=*/1);
-  // Driven bits: version=0x03 (bits 3:0), PAL=0 (bit 4), latch flag=0
-  // (bit 6), field=0 on reset (bit 7). Only bit 5 is open-bus, so it
-  // surfaces as 1 from the latch.
-  // Expected: 0b 0 0 1 0 0011 = 0x23.
-  REQUIRE(stat.data == 0x23);
-  (void)ppu;
+TEST_CASE("STAT78 retains PPU2 bit 5 and replaces bit 7 for the next CGRAM high read", "[unit][ppu]") {
+  SNES snes;
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0xA0, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0x15, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0xA0);
+  BusWrite(snes, 0x7E0000, 0x00, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x23);
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0x15);
+}
+
+TEST_CASE("Counter low reads replace PPU2 across ports and reset clears the latch", "[unit][ppu]") {
+  SNES snes;
+  TimeMasterT now = 0xABU * sppu::regs::kNormalLineCycles + 0x26U * 4U;
+  (void)BusRead(snes, sppu::regs::kSlhv, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  BusWrite(snes, 0x7E0000, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x26);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xAB);
+  BusWrite(snes, 0x7E0000, 0, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0xAA);
+  snes.GetPpu().Reset();
+  BusWrite(snes, 0x7E0000, 0xFF, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x03);
 }
 
 TEST_CASE("M7 multiplier exposes the signed 24-bit product through MPYL/M/H", "[unit][ppu]") {
@@ -589,16 +633,10 @@ TEST_CASE("OPHCT latches H counter values above 0xFF and exposes bit 8 on 2nd re
   REQUIRE(ppu.GetOphct() == 256U);
   REQUIRE(ppu.GetOpvct() == 0U);
 
-  // Consume the low byte first (a fully-driven read clobbers the bus latch
-  // to 0x00, so we have to re-prime open-bus between the two reads).
-  BusFollowResult oph_lo = BusRead(snes, sppu::regs::kOphct, /*now=*/1026);
-  REQUIRE(oph_lo.data == 0x00);  // 256 & 0xFF
-  // Re-prime open-bus to 0xFE so the 2nd-read masking is observable: only
-  // bit 0 is driven by the device; bits 7:1 must surface from the latch.
+  // CPU traffic cannot replace the zero upper bits from the PPU2 low read.
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, /*now=*/1026).data == 0x00);
   BusWrite(snes, 0x7E0000, 0xFE, /*now=*/1027);
-  BusFollowResult oph_hi = BusRead(snes, sppu::regs::kOphct, /*now=*/1028);
-  // bit 0 driven (=1 since 256 >> 8 == 1); bits 7:1 = 0xFE from latch.
-  REQUIRE(oph_hi.data == 0xFF);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, /*now=*/1028).data == 0x01);
 }
 
 TEST_CASE("OPVCT latches V counter values above 0xFF and exposes bit 8 on 2nd read", "[unit][ppu]") {
@@ -614,8 +652,35 @@ TEST_CASE("OPVCT latches V counter values above 0xFF and exposes bit 8 on 2nd re
 
   REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 1U).data == 0x00);
   BusWrite(snes, 0x7E0000, 0xFE, kLine256Start + 2U);
-  // Only counter bit 8 drives bit 0; the primed PPU2 open-bus bits remain 1.
-  REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 3U).data == 0xFF);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, kLine256Start + 3U).data == 0x01);
+}
+
+TEST_CASE("STAT78 resets both counter read phases while WRIO holds the latch flag high", "[unit][ppu][cpu_mmio]") {
+  SNES snes;
+  snes.SetConsoleModelPending(ConsoleModel::kEarlyThreeChip);
+  snes.Reset();
+
+  // Leave both ports expecting bit 8. The falling edge captures H=$21, V=$03
+  // without restarting either port. Both high reads retain PPU2 bits 7:1.
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, 1).data == 0xFFU);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, 2).data == 0xFFU);
+  TimeMasterT now = 3U * sppu::regs::kNormalLineCycles + 4U * 0x21U;
+  BusWrite(snes, CpuMmio::kWrioOffset, 0x00U, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0xFEU);
+  REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0xFEU);
+
+  // Each low-gate status read restarts both ports and retains H's bit 5,
+  // even after a CPU write. This model reports PPU2 version 1.
+  for (int pass = 0; pass < 2; ++pass) {
+    REQUIRE(BusRead(snes, sppu::regs::kOpvct, now++).data == 0x03U);
+    REQUIRE(BusRead(snes, sppu::regs::kOphct, now++).data == 0x21U);
+    BusWrite(snes, 0x7E0000U, 0x00U, now++);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x61U);
+  }
+
+  BusWrite(snes, CpuMmio::kWrioOffset, 0x80U, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x61U);
+  REQUIRE(BusRead(snes, sppu::regs::kStat78, now++).data == 0x21U);
 }
 
 TEST_CASE("STAT78 read resets both OPHCT and OPVCT 1st/2nd flipflops and clears the latch flag", "[unit][ppu]") {
@@ -1001,9 +1066,6 @@ TEST_CASE("Pending-write log overflow flushes synchronously without losing write
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
 
-  // Fill the log with shadow-only writes that ReplayWrite treats as no-ops
-  // (BGMODE at $2105 is in range but not implemented). This keeps the
-  // flush cheap while still exercising the overflow path.
   constexpr uint32_t kLogSize = 16384;
   for (uint32_t i = 0; i < kLogSize; ++i) {
     BusWrite(snes, 0x2105U, static_cast<uint8_t>(i & 0xFFU), static_cast<TimeMasterT>(i));
@@ -1394,9 +1456,18 @@ TEST_CASE("A full replay log preserves VBlank writes and prefetch across frame w
   BusWrite(snes, sppu::regs::kInidisp, 15U, 0U);
   // Default increment is on low, so all high writes address word zero.
   for (uint32_t i = 1; i < 16383U; ++i) BusWrite(snes, sppu::regs::kVmDataH, 0x11U, i);
-  BusWrite(snes, sppu::regs::kVmDataH, 0xAAU, start + 100U);
-  REQUIRE(ppu.GetPendingWriteCount() == 16384U);
-  BusWrite(snes, sppu::regs::kVmAddH, 0U, end - 1U);  // Forces the log flush.
+  SECTION("completed VBlank write") {
+    BusWrite(snes, sppu::regs::kVmDataH, 0xAAU, start + 100U);
+    REQUIRE(ppu.GetPendingWriteCount() == 16384U);
+    BusWrite(snes, sppu::regs::kVmAddH, 0U, end - 1U);
+  }
+  SECTION("overflow retains the final partial dot in write and prefetch order") {
+    // Synthetic sub-dot ordering. Both entries must still use VBlank when
+    // replayed on the first dot of the next frame.
+    BusWrite(snes, sppu::regs::kVmDataH, 0xAAU, end - 2U);
+    BusWrite(snes, sppu::regs::kVmAddH, 0U, end - 1U);
+    REQUIRE(ppu.GetPendingWriteCount() == 2U);
+  }
   REQUIRE(BusRead(snes, sppu::regs::kRdVramH, end + 8U).data == 0xAAU);
   BusWrite(snes, sppu::regs::kVmAddH, 0U, end + 16U);
   REQUIRE(BusRead(snes, sppu::regs::kRdVramH, end + 24U).data == 0U);
@@ -2759,6 +2830,191 @@ TEST_CASE("Mode 1 transparent BG pixels fall through to backdrop", "[unit][ppu]"
   REQUIRE(view.pixels[10U * view.stride + 200U] == 0x7C1FU);
 }
 
+TEST_CASE("Redirected CGRAM reads share PPU2 with model-specific status across mixed accesses",
+          "[unit][ppu][cgram][model]") {
+  for (const auto model : {ConsoleModel::kThreeChip, ConsoleModel::kEarlyThreeChip, ConsoleModel::kOneChip}) {
+    SNES snes;
+    snes.SetConsoleModelPending(model);
+    snes.Reset();
+    TimeMasterT now = 0;
+    WriteCgramWord(snes, 0, 0x3584, now);
+    WriteCgramWord(snes, 255, 0x1234, now);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+    BusWrite(snes, sppu::regs::kCgAdd, 255, now++);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1600).data == 0x84);
+    // Restart the shared phase without replacing PPU2, then buffer a low write.
+    BusWrite(snes, sppu::regs::kCgAdd, 255, 1610);
+    BusWrite(snes, sppu::regs::kCgData, 0x56, 1620);
+    REQUIRE((BusRead(snes, sppu::regs::kStat77, 1630).data & 0x0F) == 1);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1640).data == 0xB5);
+    REQUIRE(snes.GetPpu().GetCgadd() == 0);
+    REQUIRE(snes.GetPpu().GetCgram()[255] == 0x1234);
+    const uint8_t version = model == ConsoleModel::kEarlyThreeChip ? 1 : 3;
+    BusWrite(snes, CpuMmio::kWrioOffset, 0, 1645);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1650).data == (0x60 | version));
+    BusWrite(snes, CpuMmio::kWrioOffset, 0x80, 1655);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1656).data == (0x60 | version));
+    BusWrite(snes, sppu::regs::kCgData, 0xFF, 1660);
+    REQUIRE(BusRead(snes, sppu::regs::kStat78, 1665).data == (0x20 | version));
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1670).data == 0x35);
+  }
+}
+
+TEST_CASE("Pending log overflow preserves the beam at a redirected CGRAM commit", "[unit][ppu][cgram]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+  TimeMasterT now = 0;
+  WriteCgramWord(snes, 0, 0x1234, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0xAA, now++);
+  constexpr unsigned kLogSize = 16384;
+  SECTION("commit in the completed part of the log") {
+    BusWrite(snes, sppu::regs::kCgData, 0x55, 1652);  // Line 1, x=50.
+    for (unsigned i = 7; i <= kLogSize; ++i) {
+      BusWrite(snes, sppu::regs::kCgAdd, 7, 1656 + (i - 7) * 8);
+    }
+    ppu.CatchUpTo(kFrameEndNtsc);
+    CHECK(ppu.BuildFrontView().pixels[49] == 0x1234);
+    CHECK(ppu.BuildFrontView().pixels[50] == 0x55AA);
+  }
+  SECTION("commit in the unfinished dot stays queued") {
+    for (unsigned i = 6; i < kLogSize - 1; ++i) {
+      BusWrite(snes, sppu::regs::kTm, 0, i * 8);
+    }
+    constexpr TimeMasterT dot = 100 * sppu::regs::kNormalLineCycles + (22 + 50) * 4;
+    BusWrite(snes, sppu::regs::kCgData, 0x55, dot + 1);
+    BusWrite(snes, sppu::regs::kCgAdd, 7, dot + 2);
+    ppu.CatchUpTo(kFrameEndNtsc);
+    const auto view = ppu.BuildFrontView();
+    CHECK(view.pixels[99 * view.stride + 50] == 0x1234);
+    CHECK(view.pixels[99 * view.stride + 51] == 0x55AA);
+  }
+  CHECK(ppu.GetCgram()[0] == 0x55AA);
+  CHECK(ppu.GetCgram()[7] == 0);
+}
+
+TEST_CASE("CGRAM reads and writes share byte phase and retain the write buffer", "[unit][ppu][cgram]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+  ppu.Reset();
+  TimeMasterT now = 0;
+  WriteCgramWord(snes, 255, 0x1234, now);
+  BusWrite(snes, sppu::regs::kCgAdd, 255, now++);
+  BusWrite(snes, sppu::regs::kCgData, 0x56, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0x12);
+  REQUIRE(ppu.GetCgadd() == 0);
+  REQUIRE(ppu.GetCgram()[255] == 0x1234);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, now++).data == 0);
+  BusWrite(snes, sppu::regs::kCgData, 0xFF, now++);
+  (void)BusRead(snes, sppu::regs::kStat77, now++);
+  REQUIRE(ppu.GetCgram()[0] == 0x7F56);
+  REQUIRE(ppu.GetCgadd() == 1);
+}
+
+TEST_CASE("CGRAM selects the port address at each read and at high-byte commit", "[unit][ppu][cgram]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+  ppu.Reset();
+  TimeMasterT now = 0;
+  WriteCgramWord(snes, 0, 0x1234, now);
+  WriteCgramWord(snes, 7, 0x4567, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+  constexpr TimeMasterT line = 1364;
+  SECTION("read crosses both ends of the access window") {
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, line + 87).data == 0x67);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, line + 88).data == 0x12);
+    BusWrite(snes, sppu::regs::kCgAdd, 7, line + 100);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, line + 1095).data == 0x34);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, line + 1096).data == 0x45);
+    REQUIRE(ppu.GetCgadd() == 8);
+  }
+  SECTION("queued write just before the trailing edge") {
+    BusWrite(snes, sppu::regs::kCgData, 0xAA, line + 80);
+    BusWrite(snes, sppu::regs::kCgData, 0x55, line + 1095);
+    ppu.CatchUpTo(line * 2);
+    REQUIRE(ppu.GetCgram()[0] == 0x55AA);
+    REQUIRE(ppu.GetCgram()[7] == 0x4567);
+    REQUIRE(ppu.GetCgadd() == 8);
+  }
+  SECTION("forced blank releases the address between bytes") {
+    BusWrite(snes, sppu::regs::kCgData, 0xAA, line + 200);
+    BusWrite(snes, sppu::regs::kInidisp, 0x80, line + 220);
+    BusWrite(snes, sppu::regs::kCgData, 0x55, line + 240);
+    ppu.CatchUpTo(line * 2);
+    REQUIRE(ppu.GetCgram()[7] == 0x55AA);
+    REQUIRE(ppu.GetCgram()[0] == 0x1234);
+  }
+  SECTION("pre-render and VBlank use CGADD") {
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 400).data == 0x67);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 225 * line + 400).data == 0x45);
+  }
+  SECTION("overscan extends contention through line 239") {
+    BusWrite(snes, sppu::regs::kSetini, sppu::regs::kSetiniOverscanMask, now++);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 239 * line + 400).data == 0x34);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 240 * line + 400).data == 0x45);
+  }
+}
+
+TEST_CASE("Direct-color BG1 leaves the sub-screen palette address on CGRAM", "[unit][ppu][cgram]") {
+  SNES snes;
+  snes.GetPpu().Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kVmain, 0x80, now++);
+  uint8_t pixels[64];
+  std::fill_n(pixels, 64, 0xE3);
+  WriteTile8bpp(snes, 0x1000, 0, pixels, now);
+  std::fill_n(pixels, 64, 2);
+  WriteTile4bpp(snes, 0x2000, 0, pixels, now);
+  WriteCgramWord(snes, 2, 0x1234, now);
+  BusWrite(snes, sppu::regs::kBgmode, 3, now++);
+  BusWrite(snes, sppu::regs::kBg12Nba, 0x21, now++);
+  BusWrite(snes, sppu::regs::kCgwsel, sppu::regs::kCgwselDirectColorMask, now++);
+  BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmBg1Mask, now++);
+  BusWrite(snes, sppu::regs::kTs, sppu::regs::kTmBg2Mask, now++);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1600).data == 0x34);
+}
+
+TEST_CASE("CGRAM replay redirects to the indexed main layer before color math", "[unit][ppu][cgram]") {
+  SNES snes;
+  Ppu& ppu = snes.GetPpu();
+  ppu.Reset();
+  TimeMasterT now = 0;
+  BusWrite(snes, sppu::regs::kVmain, 0x80, now++);
+  uint8_t pixels[64];
+  std::fill_n(pixels, 64, 1);
+  pixels[2] = 2;  // x=50 switches to index 2, x=49 uses index 1.
+  WriteTile2bpp(snes, 0x1000, 0, pixels, now);
+  WriteCgramWord(snes, 1, 0x1234, now);
+  BusWrite(snes, sppu::regs::kBg12Nba, 1, now++);
+  BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmBg1Mask, now++);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+  BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+  REQUIRE(BusRead(snes, sppu::regs::kRdCgram, 1600).data == 0x34);
+  BusWrite(snes, sppu::regs::kCgAdd, 7, 1620);
+  BusWrite(snes, sppu::regs::kCgData, 0xAA, 1640);
+  SECTION("dot-start commit affects the next matching pixel") {
+    BusWrite(snes, sppu::regs::kCgData, 0x55, 1652);  // x=50
+    ppu.CatchUpTo(kFrameEndNtsc);
+    REQUIRE(ppu.BuildFrontView().pixels[49] == 0x1234);
+    REQUIRE(ppu.BuildFrontView().pixels[50] == 0);
+    REQUIRE(ppu.BuildFrontView().pixels[51] == 0x55AA);
+  }
+  SECTION("mid-dot commit drained after x=50 retains the address from x=49") {
+    BusWrite(snes, sppu::regs::kCgData, 0x55, 1653);
+    ppu.CatchUpTo(1700);
+  }
+  SECTION("an intervening read drains the same mid-dot commit") {
+    BusWrite(snes, sppu::regs::kCgData, 0x55, 1653);
+    (void)BusRead(snes, sppu::regs::kStat77, 1654);
+  }
+  REQUIRE(ppu.GetCgram()[1] == 0x55AA);
+  REQUIRE(ppu.GetCgram()[2] == 0);
+  REQUIRE(ppu.GetCgram()[7] == 0);
+}
+
 TEST_CASE("Mode 0 BG1 2bpp tile uses CGRAM region 0", "[unit][ppu]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();
@@ -2955,6 +3211,36 @@ TEST_CASE("Mode 0 priority: BG1 prio-0 wins over BG2 prio-0", "[unit][ppu]") {
   ppu.CatchUpTo(kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
   REQUIRE(view.pixels[0U * view.stride + 0U] == 0x001FU);  // BG1 red wins
+}
+
+TEST_CASE("Hires CGRAM replay retains the main sample of the completed dot", "[unit][ppu][hires][cgram]") {
+  for (uint8_t mode : {uint8_t{5}, uint8_t{6}}) {
+    CAPTURE(mode);
+    SNES snes;
+    TimeMasterT now = 1;
+    BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
+    uint8_t pixels[64];
+    for (unsigned i = 0; i < 64; ++i) pixels[i] = (i & 1U) ? 2U : 1U;
+    WriteTile4bpp(snes, 0x1000U, 0, pixels, now);
+    WriteCgramWord(snes, 1, 0x1234, now);
+    WriteCgramWord(snes, 2, 0x3584, now);
+    BusWrite(snes, sppu::regs::kBgmode, mode, now++);
+    BusWrite(snes, sppu::regs::kBg12Nba, 1, now++);
+    BusWrite(snes, sppu::regs::kTm, 1, now++);
+    BusWrite(snes, sppu::regs::kTs, 1, now++);
+    BusWrite(snes, sppu::regs::kCgAdd, 7, now++);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0F, now++);
+
+    // After one visible dot, TS used index 1 and TM used index 2.
+    constexpr TimeMasterT after_dot = sppu::regs::kNormalLineCycles + 4U * (sppu::regs::kVisibleHStart + 1U);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot).data == 0x84);
+    REQUIRE(BusRead(snes, sppu::regs::kRdCgram, after_dot + 1).data == 0xB5);
+    REQUIRE(snes.GetPpu().GetCgadd() == 8);
+    snes.GetPpu().CatchUpTo(kFrameEndNtsc);
+    const auto view = snes.GetPpu().BuildFrontView();
+    REQUIRE(view.pixels[0] == 0x1234);
+    REQUIRE(view.pixels[1] == 0x3584);
+  }
 }
 
 TEST_CASE("Mode 5 with only TM enabled alternates backdrop and BG1", "[unit][ppu][hires]") {

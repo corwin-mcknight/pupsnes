@@ -2,11 +2,11 @@
 
 ## PPU memory access and sampling phases
 
-**The PPU lacks hardware-specific access and fetch phases.** The [VRAM port model](docs/vram-ports.md) permits transfers during forced blank and VBlank. Exact [transfer edges (#30)](https://github.com/corwin-mcknight/pupsnes/issues/30) and [invalid refill data (#31)](https://github.com/corwin-mcknight/pupsnes/issues/31) still need hardware validation. OAM and CGRAM accesses use simplified port behavior. The renderer consumes state through dot-based replay without separately modeling the hardware's memory fetch and register-latching phases.
+**The PPU lacks hardware-specific access and fetch phases.** The [VRAM port model](docs/vram-ports.md) permits transfers during forced blank and VBlank. Exact [transfer edges (#30)](https://github.com/corwin-mcknight/pupsnes/issues/30) and [invalid refill data (#31)](https://github.com/corwin-mcknight/pupsnes/issues/31) still need hardware validation. [OAM ports](docs/oam-ports.md) follow the modeled OBJ pipeline. [CGRAM arbitration](docs/cgram.md) uses the last completed palette lookup pending hardware measurements in [#33](https://github.com/corwin-mcknight/pupsnes/issues/33). The renderer consumes state through dot-based replay without separately modeling the hardware's memory fetch and register-latching phases.
 
 Correct implementation must account for when memory is available, which address or latch an access affects, and when each value is consumed by rendering. Placing a write at the correct dot does not by itself establish those behaviors. Investigate each port and register family against hardware evidence, including active display, blanking transitions, and writes around fetch boundaries.
 
-**Partial-dot replay needs validation.** A full 16,384-entry log now catches up completed dots before draining the remaining writes. A register read or overflow can still drain through a timestamp inside an unfinished dot. [Issue #36](https://github.com/corwin-mcknight/pupsnes/issues/36) tracks whether the pending pixel can observe that state early.
+**A register read can change an unfinished pixel ([#36](https://github.com/corwin-mcknight/pupsnes/issues/36)).** The full log now replays completed dots and retains pending mid-dot writes for bus-paced traffic. A read still drains through its timestamp, which can change the pixel in progress. See the [CGRAM reproduction](docs/cgram.md#limits).
 
 ## DMA, HDMA, and refresh scheduling
 
@@ -24,7 +24,7 @@ Establish bus ownership, pending transfers, legal interruption points, alignment
 
 ## Other observable state and hardware scope
 
-**PPU open bus remains partially implemented ([#15](https://github.com/corwin-mcknight/pupsnes/issues/15)).** STAT77 bit 4 now comes from a PPU1 read latch updated by reads of `$2134–$2136`, `$2138–$213A`, and `$213E`, following [Anomie's register documentation](https://raw.githubusercontent.com/gilligan/snesdev/master/docs/snes_registers.txt). CPU bus activity, PPU writes, and PPU2 reads do not replace this latch. Emulator reset initializes it to zero for determinism; this is not a measured hardware power-on value. PPU1 write-only register readback and separate PPU2 latch behavior remain unimplemented; other floating bits still use the CPU latch. Those remaining register sequences and latch ownership rules stay in #15.
+**Physical PPU latch retention remains unmeasured ([#35](https://github.com/corwin-mcknight/pupsnes/issues/35)).** [PPU register reads](docs/ppu-open-bus.md) use separate PPU1 and PPU2 latches with deterministic zero initialization. The WRIO acknowledgement sequence also awaits console validation in [#38](https://github.com/corwin-mcknight/pupsnes/issues/38).
 
 **Reset policies are conflated.** Current reset paths use cold-start initialization, including deterministic memory/register seeds in several devices. Separate power-on, reset-button, and deterministic test initialization policies, preserving state where the selected hardware reset requires it.
 

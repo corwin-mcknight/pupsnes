@@ -74,7 +74,7 @@ For PPU registers, the contract is **writes queue, reads catch up**. APU port wr
 3. The target's next `tick()` replays the log in order as it advances time, interleaving replay with per-device work (dot emission for the PPU).
 4. Control returns immediately.
 
-Enqueues are monotonic in cycle because the CPU's master time advances monotonically. Overflow of a fixed-size log (e.g., the PPU's 16384 entries) triggers a synchronous soft-limit flush: the device drains up to the new entry's cycle before appending, so no write is lost.
+Enqueues are monotonic in cycle because the CPU's master time advances monotonically. When the PPU's 16,384-entry log fills, the PPU catches up to the incoming cycle and drains through the current dot's start. It compacts any later writes before appending the new entry. Only a synthetic burst filling the entire log after the start of a single unfinished dot forces a drain through the incoming cycle. See [#36](https://github.com/corwin-mcknight/pupsnes/issues/36) for unfinished-pixel behavior during register reads.
 
 ### Device API signatures
 
@@ -86,7 +86,7 @@ virtual MmioReadResult ReadRegister(uint32_t offset, TimeMasterT current_time);
 virtual void WriteRegister(uint32_t offset, uint8_t data, TimeMasterT current_time);
 ```
 
-`driven_mask` is `0xFF` for fully-driven bits, `0x00` for pure open-bus registers (reads return the bus latch), or partial (e.g., CGRAM high-byte reads drive only bits 6:0). Storage-only devices (WRAM, Cartridge ROM) always drive `0xFF`.
+`driven_mask` is `0xFF` for fully-driven bits, `0x00` for pure open-bus registers (reads return the bus latch), or a partial mask for a device driving only some CPU bus bits. The [PPU read latches](ppu-open-bus.md) resolve floating bits internally. A CGRAM high read retains PPU2 bit 7 and drives all eight CPU bus bits. Storage-only devices (WRAM, Cartridge ROM) always drive `0xFF`.
 
 `HandleDebugRead` / `HandleDebugWrite` are out-of-band debugger-facing accessors; they do not participate in the lazy-replay contract and do not receive `current_time`.
 

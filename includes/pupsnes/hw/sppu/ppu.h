@@ -54,7 +54,7 @@ struct PpuHvbStatus {
 // to the dot's start cycle before fetching).
 //
 // Synchronization model — "writes queue, reads catch up":
-//   * WriteRegister appends to `pending_writes_` and returns immediately.
+//   * WriteRegister queues writes and catches up only when the log fills.
 //   * ReadRegister runs after the bus has already caught us up to the read's
 //     master cycle (SystemBus gates `kSameClockMmio` catch-up on reads), so
 //     the rendering loop has processed every completed dot. The read handler
@@ -183,9 +183,9 @@ class Ppu : public Device {
   [[nodiscard]] uint16_t GetOamByteAddrReload() const { return oam_byte_addr_reload_; }
   [[nodiscard]] bool GetOamPriorityRotation() const { return oam_priority_rotation_; }
   [[nodiscard]] uint8_t GetCgadd() const { return cgadd_; }
-  [[nodiscard]] bool GetCgramWriteLatchHigh() const { return cgram_write_latch_high_; }
+  [[nodiscard]] bool GetCgramWriteLatchHigh() const { return cgram_high_; }
   [[nodiscard]] uint8_t GetCgramWriteLatchData() const { return cgram_write_latch_data_; }
-  [[nodiscard]] bool GetCgramReadLatchHigh() const { return cgram_read_latch_high_; }
+  [[nodiscard]] bool GetCgramReadLatchHigh() const { return cgram_high_; }
   [[nodiscard]] const uint16_t* GetCgram() const { return cgram_->data(); }
 
   // Live cursor accessor used by the H/V-IRQ scheduler. Returns the current
@@ -442,6 +442,7 @@ class Ppu : public Device {
     uint16_t bgr;
     uint8_t layer_id;
     bool obj_palette_high;
+    uint8_t palette_index = 0;
   };
   struct ResolvedScreens {
     ResolvedPixel main;
@@ -545,14 +546,13 @@ class Ppu : public Device {
   // the debugger; does not affect the underlying framebuffer data.
   bool force_overscan_draw_ = false;
 
-  // CGRAM addressing + latches. Write-twice latch and read-twice latch track
-  // independently; writing $2121 (CGADD) clears both (the byte address becomes
-  // word-aligned again). cgadd_ is the 8-bit word index into cgram_.
+  // CGDATA and RDCGRAM share the byte selector. Only low writes replace the buffer.
+  [[nodiscard]] uint8_t CgramPortAddress(TimeMasterT cycle) const;
   uint8_t cgadd_ = 0;
   uint8_t cgram_write_latch_data_ = 0;
-  bool cgram_write_latch_high_ = false;
-  uint8_t cgram_read_latch_data_ = 0;
-  bool cgram_read_latch_high_ = false;
+  bool cgram_high_ = false;
+  uint8_t cgram_render_address_ = 0;
+  uint8_t cgram_previous_address_ = 0;
 
   // VRAM addressing. vmadd_ is the 16-bit word address (only 15 bits reach the
   // 64 KiB backing store; top bit is unused). vram_prefetch_ caches the 16-bit
@@ -583,8 +583,8 @@ class Ppu : public Device {
   // OPHCT/OPVCT latched H/V counters (9-bit) and per-register read-twice
   // flipflops. SLHV ($2137) captures the counters only while WRIO ($4201)
   // bit 7 is high; WRIO's bit-7 falling edge also captures them. Capturing
-  // leaves the read flipflops unchanged. Reading STAT78 ($213F) resets both
-  // flipflops and clears the latch flag (bit 6).
+  // leaves the read flipflops unchanged. Reading STAT78 ($213F) always resets
+  // both flipflops. It clears the latch flag (bit 6) only when WRIO bit 7 is high.
   uint16_t ophct_ = 0;
   uint16_t opvct_ = 0;
   bool ophct_read_high_ = false;
@@ -594,6 +594,9 @@ class Ppu : public Device {
   // Last byte read from $2134-$2136, $2138-$213A, or $213E.
   // STAT77's floating bit 4 belongs to this domain, not the CPU bus latch.
   uint8_t ppu1_read_latch_ = 0;
+
+  // Last byte read from $213B-$213D or $213F. Writes leave both latches alone.
+  uint8_t ppu2_read_latch_ = 0;
 
   // Mode 7 matrix/multiplier state. All parameters share the M7_old byte latch
   // for their write-twice protocol. Centers and scroll use only signed low
@@ -671,8 +674,8 @@ class Ppu : public Device {
 
   // --- Pending-write log ---
   // Fixed-size to avoid allocation on the hot write path. DMA bursts and
-  // HDMA can enqueue thousands of entries per frame; 16K covers the worst
-  // case. Overflow triggers an internal flush via EnqueueWrite.
+  // HDMA can enqueue thousands of entries per frame. EnqueueWrite replays
+  // completed dots and compacts the remaining entries when the log fills.
   static constexpr std::size_t kPendingWriteLogSize = 16384;
   std::unique_ptr<std::array<PpuPokeLogEntry, kPendingWriteLogSize>> pending_writes_;
   uint32_t pending_writes_count_ = 0;

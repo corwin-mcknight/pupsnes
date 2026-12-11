@@ -18,6 +18,13 @@ namespace pupsnes {
 
 namespace {
 
+// Resolve floating bits on the chip's own bus before driving the full byte
+// onto the CPU bus. See docs/ppu-open-bus.md for the register map.
+MmioReadResult ReadPpuBus(uint8_t& latch, uint8_t value, uint8_t driven = 0xFFU) {
+  latch = static_cast<uint8_t>((value & driven) | (latch & static_cast<uint8_t>(~driven)));
+  return {latch, 0xFFU};
+}
+
 // Pack two VRAM bytes (low, high) into a 16-bit word for the prefetch buffer.
 constexpr uint16_t PackWord(uint8_t lo, uint8_t hi) {
   return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8));
@@ -95,6 +102,7 @@ void Ppu::Reset() {
   shadow_.fill(0);
   // Deterministic emulator reset value; hardware power-on charge is unspecified.
   ppu1_read_latch_ = 0;
+  ppu2_read_latch_ = 0;
   // INIDISP power-on: forced blank set, brightness 0. ROMs disable forced
   // blank and ramp brightness in their init code.
   forced_blank_ = true;
@@ -138,9 +146,9 @@ void Ppu::Reset() {
 
   cgadd_ = 0;
   cgram_write_latch_data_ = 0;
-  cgram_write_latch_high_ = false;
-  cgram_read_latch_data_ = 0;
-  cgram_read_latch_high_ = false;
+  cgram_high_ = false;
+  cgram_render_address_ = 0;
+  cgram_previous_address_ = 0;
 
   vmadd_ = 0;
   vmain_ = 0;
@@ -401,6 +409,18 @@ void Ppu::OnFrameEndSignal(TimeMasterT master_time) {
                                    [this](TimeMasterT t) { OnFrameEndSignal(t); });
 }
 
+uint8_t Ppu::CgramPortAddress(TimeMasterT cycle) const {
+  // A mid-dot write can drain at the next dot start or immediately on a
+  // register read. Sample the same palette address in either replay path.
+  const bool previous = cycle < local_time_ - partial_dot_cycles_;
+  if (h_ == 0U) return cgadd_;
+  const uint32_t dot = previous ? h_ - 1U : h_;
+  // ares/bsnes CGRAM arbitration spans master clocks [88,1096), a
+  // narrower interval than the output raster. See docs/cgram.md.
+  if (forced_blank_ || v_ == 0 || v_ >= VblankStartLine() || dot < 22U || dot >= 274U) return cgadd_;
+  return previous ? cgram_previous_address_ : cgram_render_address_;
+}
+
 MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
   // Lazy-replay contract: any write with cycle <= current_time must be
   // visible to this read. CatchUpTo stops exactly at the requested time,
@@ -420,14 +440,10 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
     return {0x00U, 0x00U};
   }
 
-  const auto read_ppu1 = [this](uint8_t value) -> MmioReadResult {
-    ppu1_read_latch_ = value;
-    return {value, 0xFFU};
-  };
   switch (reg) {
-    case sppu::regs::kMpyL: return read_ppu1(static_cast<uint8_t>(m7_product_ & 0xFFU));
-    case sppu::regs::kMpyM: return read_ppu1(static_cast<uint8_t>((m7_product_ >> 8U) & 0xFFU));
-    case sppu::regs::kMpyH: return read_ppu1(static_cast<uint8_t>((m7_product_ >> 16U) & 0xFFU));
+    case sppu::regs::kMpyL: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>(m7_product_ & 0xFFU));
+    case sppu::regs::kMpyM: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>((m7_product_ >> 8U) & 0xFFU));
+    case sppu::regs::kMpyH: return ReadPpuBus(ppu1_read_latch_, static_cast<uint8_t>((m7_product_ >> 16U) & 0xFFU));
     case sppu::regs::kSlhv: {
       // Dummy-read latches the current H/V counters into OPHCT/OPVCT and
       // sets the latch flag (STAT78.bit6). Per fullsnes the gating condition
@@ -441,30 +457,28 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       SyncObjPipeline(h_);
       const uint8_t value = ReadOamByte(OamPortAddress());
       oam_byte_addr_ = static_cast<uint16_t>((oam_byte_addr_ + 1U) & 0x3FFU);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdVramL: {
       const uint8_t value = static_cast<uint8_t>(vram_prefetch_ & 0xFFU);
       MaybeAdvanceVramReadOnPort(/*is_high_port=*/false, current_time);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdVramH: {
       const uint8_t value = static_cast<uint8_t>((vram_prefetch_ >> 8) & 0xFFU);
       MaybeAdvanceVramReadOnPort(/*is_high_port=*/true, current_time);
-      return read_ppu1(value);
+      return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdCgram: {
-      const uint16_t word = (*cgram_)[cgadd_];
-      if (!cgram_read_latch_high_) {
-        cgram_read_latch_high_ = true;
-        return {static_cast<uint8_t>(word & 0xFFU), 0xFFU};
+      const uint16_t word = (*cgram_)[CgramPortAddress(current_time)];
+      if (!cgram_high_) {
+        cgram_high_ = true;
+        return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(word & 0xFFU));
       }
-      cgram_read_latch_high_ = false;
+      cgram_high_ = false;
       const uint8_t high_byte = static_cast<uint8_t>((word >> 8) & 0x7FU);
       cgadd_ = static_cast<uint8_t>(cgadd_ + 1U);
-      // Bit 7 of CGRAM high-byte reads is open-bus — only bits 6:0 are
-      // driven by the PPU. The bus merges the floating bit from the latch.
-      return {high_byte, 0x7FU};
+      return ReadPpuBus(ppu2_read_latch_, high_byte, 0x7FU);
     }
     case sppu::regs::kOphct: return ReadOpct(ophct_, ophct_read_high_);
     case sppu::regs::kOpvct: return ReadOpct(opvct_, opvct_read_high_);
@@ -476,32 +490,38 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       const uint8_t version = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu1_version;
       const uint8_t value = static_cast<uint8_t>(version | (obj_range_over_ ? sppu::regs::kStat77RangeOverMask : 0U) |
                                                  (obj_time_over_ ? sppu::regs::kStat77TimeOverMask : 0U));
-      return read_ppu1(
-          static_cast<uint8_t>(static_cast<uint32_t>(value) | (static_cast<uint32_t>(ppu1_read_latch_) & 0x10U)));
+      return ReadPpuBus(ppu1_read_latch_, value, 0xEFU);
     }
     case sppu::regs::kStat78: {
       // Bits 3:0 = PPU2 version, bit 4 = NTSC/PAL (0=NTSC), bit 5 is
       // open bus, bit 6 = H/V latch flag, bit 7 = interlace field toggle.
-      // Reading resets both OPHCT/OPVCT read flip-flops and clears the latch flag.
+      // WRIO.7 low holds bit 6 high. Only a high-gate read acknowledges
+      // the pending capture, but every read restarts both counter ports.
       uint8_t value = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu2_version;
       if (field_) {
         value = static_cast<uint8_t>(value | sppu::regs::kStat78FieldMask);
       }
-      if (hv_latch_flag_) {
+      const bool latch_enabled = snes_->cpu_mmio->IsHvLatchEnabled();
+      if (!latch_enabled || hv_latch_flag_) {
         value = static_cast<uint8_t>(value | sppu::regs::kStat78LatchFlagMask);
       }
       const uint8_t driven = static_cast<uint8_t>(sppu::regs::kStat78VersionMask | sppu::regs::kStat78PalMask |
                                                   sppu::regs::kStat78FieldMask | sppu::regs::kStat78LatchFlagMask);
       ophct_read_high_ = false;
       opvct_read_high_ = false;
-      hv_latch_flag_ = false;
-      return {value, driven};
+      if (latch_enabled) {
+        hv_latch_flag_ = false;
+      }
+      return ReadPpuBus(ppu2_read_latch_, value, driven);
     }
-    default:
-      // Every other port in $2100-$213F reads as pure open-bus per
-      // "correct from the start": write-only registers (INIDISP, VMAIN, etc.)
-      // surface bus-driven bits rather than returning zero.
+    default: {
+      // Only $21x4-$21x6 and $21x8-$21xA (x = 0, 1, 2) expose PPU1.
+      const uint16_t port = reg & 0x0FU;
+      if (reg < 0x2130U && ((port >= 4U && port <= 6U) || (port >= 8U && port <= 10U))) {
+        return {ppu1_read_latch_, 0xFFU};
+      }
       return {0x00U, 0x00U};
+    }
   }
 }
 
@@ -554,10 +574,19 @@ FrameBufferView Ppu::BuildFrontView() const {
 
 bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data) {
   if (pending_writes_count_ >= kPendingWriteLogSize) {
-    // Replay at the correct scanlines even on overflow. As on a read,
-    // drain any remaining partial-dot writes through the bus timestamp.
+    // Replay completed dots at their own beam positions. Only writes through
+    // the current dot's start can be applied without changing its pixel.
     CatchUpTo(cycle);
-    DrainPendingWritesUpTo(cycle);
+    DrainPendingWritesUpTo(local_time_ - partial_dot_cycles_);
+    if (pending_writes_cursor_ != 0) {
+      auto first = pending_writes_->begin();
+      std::move(first + pending_writes_cursor_, first + pending_writes_count_, first);
+      pending_writes_count_ -= pending_writes_cursor_;
+      pending_writes_cursor_ = 0;
+    } else if (pending_writes_count_ == kPendingWriteLogSize) {
+      // Synthetic callers can enqueue a full log within one partial dot.
+      DrainPendingWritesUpTo(cycle);
+    }
   }
   (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data, prior_bus_data};
   return true;
@@ -866,7 +895,7 @@ Ppu::ResolvedScreens Ppu::ResolveMode7Screens(uint32_t screen_x, uint32_t screen
       // BBGGGRRR -> BB000 GGG00 RRR00. EXTBG BG2 always uses CGRAM.
       color = static_cast<uint16_t>(((index & 0x07U) << 2U) | ((index & 0x38U) << 4U) | ((index & 0xC0U) << 7U));
     }
-    return {color, layer, layer == 4U && (index & 0x40U) != 0U};
+    return {color, layer, layer == 4U && (index & 0x40U) != 0U, index};
   };
   return {resolve(main_mask), resolve(sub_mask)};
 }
@@ -949,8 +978,8 @@ Ppu::ResolvedScreens Ppu::ResolveScreenPixels(uint32_t screen_x, uint32_t screen
     }
   }
   // OBJ palette 4..7 are math-eligible; BG/backdrop never use this flag.
-  return {{main_color, main_layer, main_layer == 4U && (main_index & 0x40U) != 0U},
-          {sub_color, sub_layer, sub_layer == 4U && (sub_index & 0x40U) != 0U}};
+  return {{main_color, main_layer, main_layer == 4U && (main_index & 0x40U) != 0U, main_index},
+          {sub_color, sub_layer, sub_layer == 4U && (sub_index & 0x40U) != 0U, sub_index}};
 }
 
 void Ppu::RebuildWindowLogic() {
@@ -1059,6 +1088,8 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
                                      ? static_cast<uint8_t>(inidisp_window_glitch_ & sppu::regs::kInidispBrightnessMask)
                                      : brightness_;
 
+  cgram_previous_address_ = cgram_render_address_;
+  if (h == 0U) cgram_render_address_ = 0;
   uint16_t color = 0;
   uint16_t even = 0;
   const bool hires = IsHires();
@@ -1073,8 +1104,12 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
             : 0U;
     const uint8_t main_mask =
         main_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & main_window_layers_));
+    const bool direct = (bg_mode_ == 3U || bg_mode_ == 4U || bg_mode_ == 7U) &&
+                        (cgwsel_ & sppu::regs::kCgwselDirectColorMask) != 0U;
+    // Direct color can expose the sub-screen lookup even with math off.
+    const bool use_sub = (cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U;
     const uint8_t sub_mask =
-        hires || ((cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U)
+        hires || use_sub || direct
             ? sub_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & sub_window_layers_))
             : 0U;
 
@@ -1092,6 +1127,12 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
         hires ? ResolvedScreens{ResolveScreenPixels(2U * screen_x + 1U, screen_y, obj_px, main_mask, 0U).main,
                                 ResolveScreenPixels(2U * screen_x, screen_y, obj_px, 0U, sub_mask).sub}
               : ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
+    // The DAC looks up sub then main. Direct-color BG1 bypasses CGRAM.
+    if (!direct || screens.main.layer_id != 0U) {
+      cgram_render_address_ = screens.main.palette_index;
+    } else if (screens.sub.layer_id != 0U) {
+      cgram_render_address_ = screens.sub.palette_index;
+    }
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
     color = BrightnessScale(composed, brightness_now);
@@ -1278,22 +1319,19 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
 
     case sppu::regs::kCgAdd:
       cgadd_ = data;
-      cgram_write_latch_high_ = false;
-      cgram_read_latch_high_ = false;
+      cgram_high_ = false;
       break;
     case sppu::regs::kCgData:
-      if (!cgram_write_latch_high_) {
+      if (!cgram_high_) {
         cgram_write_latch_data_ = data;
-        cgram_write_latch_high_ = true;
+        cgram_high_ = true;
       } else {
-        // Commit the full 15-bit BGR word. Bit 15 is forced to 0 — CGRAM
-        // words only have 15 meaningful bits (BGR555). fullsnes confirms the
-        // stored MSB reads back as 0.
+        // CGRAM stores 15 bits. PPU2 supplies bit 7 on high-byte reads.
         const uint16_t word =
             static_cast<uint16_t>((static_cast<uint16_t>(data & 0x7FU) << 8) | cgram_write_latch_data_);
-        (*cgram_)[cgadd_] = word;
+        (*cgram_)[CgramPortAddress(cycle)] = word;
         cgadd_ = static_cast<uint8_t>(cgadd_ + 1U);
-        cgram_write_latch_high_ = false;
+        cgram_high_ = false;
       }
       break;
 
@@ -1501,10 +1539,10 @@ MmioReadResult Ppu::ReadOpct(uint16_t counter, bool& read_high) {
   // to open-bus per fullsnes).
   if (!read_high) {
     read_high = true;
-    return {static_cast<uint8_t>(counter & 0xFFU), 0xFFU};
+    return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(counter & 0xFFU));
   }
   read_high = false;
-  return {static_cast<uint8_t>((counter >> 8) & 0x01U), sppu::regs::kOpctHighDrivenMask};
+  return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(counter >> 8), sppu::regs::kOpctHighDrivenMask);
 }
 
 void Ppu::WriteM7Parameter(uint16_t& parameter, uint8_t data) {
