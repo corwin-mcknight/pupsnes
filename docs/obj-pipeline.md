@@ -42,7 +42,10 @@ The remaining work is tracked in these focused follow-ups:
 | Complete PPU open-bus domains: STAT77 bit 4 uses a PPU1 read latch; write-only PPU1 readback and PPU2 remain | [#15](https://github.com/corwin-mcknight/pupsnes/issues/15) |
 | Odd-address OAM priority rotation | implemented in #16; residual model limits in #16's closing note |
 | Interlaced OBJ selection and fetching | [#17](https://github.com/corwin-mcknight/pupsnes/issues/17), coordinated with interlaced presentation in #6 |
-| Sub-dot forced-blank collisions and hardware validation of phase edges | [#18](https://github.com/corwin-mcknight/pupsnes/issues/18) |
+| Sub-dot INIDISP early-read effects on OAM selection and graphics fetches, including a tile interrupted between its two words | [#27](https://github.com/corwin-mcknight/pupsnes/issues/27) |
+| Sprite fetch recovery after the blank bit clears | [#28](https://github.com/corwin-mcknight/pupsnes/issues/28) |
+| Blank bit vs VRAM port activity as the OBJ fetch gate, and 1-CHIP differences | [#29](https://github.com/corwin-mcknight/pupsnes/issues/29) |
+| Hardware validation of the dot-phase edges | [#27](https://github.com/corwin-mcknight/pupsnes/issues/27), same offset sweep |
 
 Performance experiments and the temporary every-dot differential reference belong under ignored `build/profiles/obj-timing/`; they are not alternate production renderers or user-selectable accuracy modes.
 
