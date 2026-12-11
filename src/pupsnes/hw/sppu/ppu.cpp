@@ -101,6 +101,7 @@ void Ppu::Reset() {
   brightness_ = 0;
   inidisp_window_open_ = false;
   inidisp_window_glitch_ = 0;
+  obj_interlace_ = false;
   overscan_ = false;
 
   bg_mode_ = 0;
@@ -166,6 +167,7 @@ void Ppu::Reset() {
   obj_next_dot_ = 0;
   obj_sync_dot_ = 0;
   obj_first_ = 0;
+  obj_last_fetch_ = 0;
   obj_selected_count_ = 0;
   obj_fetch_remaining_ = 0;
   obj_fetch_column_ = 0;
@@ -432,7 +434,8 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       return {0x00U, 0x00U};
     }
     case sppu::regs::kRdOam: {
-      const uint8_t value = ReadOamByte(oam_byte_addr_);
+      SyncObjPipeline(h_);
+      const uint8_t value = ReadOamByte(OamPortAddress());
       oam_byte_addr_ = static_cast<uint16_t>((oam_byte_addr_ + 1U) & 0x3FFU);
       return read_ppu1(value);
     }
@@ -1084,6 +1087,7 @@ void Ppu::ApplyInidisp(uint8_t value, TimeMasterT cycle) {
   const uint8_t old_brightness = brightness_;
   forced_blank_ = (value & sppu::regs::kInidispForcedBlankMask) != 0U;
   brightness_ = value & sppu::regs::kInidispBrightnessMask;
+  if (old_blank && !forced_blank_ && v_ == VblankStartLine()) oam_byte_addr_ = oam_byte_addr_reload_;
   if (old_blank != forced_blank_) {
     events::Emit(snes_->GetEmuEventSink(), cycle, CursorHv(), EmuEventKind::kPpuForcedBlankChange, old_blank,
                  forced_blank_);
@@ -1100,6 +1104,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
   switch (offset) {
     case sppu::regs::kInidisp:
     case sppu::regs::kObsel:
+    case sppu::regs::kSetini:
     case sppu::regs::kOamData:
     case sppu::regs::kVmDataL:
     case sppu::regs::kVmDataH: SyncObjPipeline(h_); break;
@@ -1138,7 +1143,11 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       break;
     }
     case sppu::regs::kOamData: {
-      const uint16_t addr = oam_byte_addr_;
+      const uint16_t addr = OamPortAddress();
+      if (!forced_blank_ && v_ < VblankStartLine()) {
+        // The high table sees every byte, even when X/Y is still buffered.
+        WriteOamByte(static_cast<uint16_t>(0x200U | (addr >> 4U)), data);
+      }
       // Every even write refreshes the shared buffer, including high OAM.
       if ((addr & 1U) == 0U) {
         oam_write_latch_ = data;
@@ -1153,7 +1162,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
         // High OAM: every write also commits its byte immediately.
         WriteOamByte(addr, data);
       }
-      oam_byte_addr_ = static_cast<uint16_t>((addr + 1U) & 0x3FFU);
+      oam_byte_addr_ = static_cast<uint16_t>((oam_byte_addr_ + 1U) & 0x3FFU);
       break;
     }
 
@@ -1223,6 +1232,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       break;
 
     case sppu::regs::kSetini:
+      obj_interlace_ = (data & sppu::regs::kSetiniObjInterlaceMask) != 0U;
       overscan_ = (data & sppu::regs::kSetiniOverscanMask) != 0U;
       m7_extbg_ = (data & sppu::regs::kSetiniExtbgMask) != 0U;
       break;
@@ -1470,6 +1480,42 @@ void Ppu::WriteBgScroll(uint8_t bg, uint8_t data, bool is_hofs) {
     bg_row_dirty_[1] = true;
   }
   bg_scroll_prev_ = data;
+}
+
+uint8_t Ppu::FirstObjIndex() const {
+  // Priority rotation. Anomie's register doc ("Sprite Priority": "take the
+  // current internal OAM word address (not affected by OAM Address
+  // Invalidation)") makes the rotation point the CPU-visible address, which
+  // is what oam_byte_addr_ holds while rendering; the internal address that
+  // hardware invalidates during a scanline is tracked separately in #13.
+  //
+  // The same paragraph documents one oddity: when the address sits on the
+  // last byte of a 4-byte sprite record, the first sprite becomes
+  // ((address >> 2) + Y) & 0x7F for line Y instead of a fixed index, so the
+  // rotation point advances with the rendered line. Worked example: all 128
+  // 8x8 sprites at Y=63, $8000 to $2102/$2103, then three reads of $2138 —
+  // sprites 63-70 take priority on successive scanlines.
+  if (!oam_priority_rotation_) return 0;
+  uint32_t first = static_cast<uint32_t>(oam_byte_addr_) >> 2U;
+  if ((oam_byte_addr_ & 0x03U) == 0x03U) first += v_;
+  return static_cast<uint8_t>(first & 0x7FU);
+}
+
+// Call after syncing operations strictly before this dot. The CPU supplies
+// the byte phase even when the renderer supplies the word (docs/oam-ports.md).
+uint16_t Ppu::OamPortAddress() const {
+  if (forced_blank_ || v_ >= VblankStartLine()) return oam_byte_addr_;
+  uint32_t index = obj_last_fetch_;
+  if (h_ < 256U) {
+    // Dot zero may still be pending. Selection can skip ineligible sprites
+    // or stop at range-over, but the port still follows the scan position.
+    const uint32_t first = h_ == 0U ? FirstObjIndex() : obj_first_;
+    index = (first + h_ / 2U) & 0x7FU;
+  } else if (h_ >= kObjFetchStart) {
+    const auto remaining = h_ == kObjFetchStart ? obj_selected_count_ : obj_fetch_remaining_;
+    if (remaining != 0U) index = obj_selected_[remaining - 1U];
+  }
+  return static_cast<uint16_t>((index << 2U) | (oam_byte_addr_ & 1U));
 }
 
 void Ppu::WriteOamByte(uint16_t byte_addr, uint8_t data) { (*oam_)[OamByteSlot(byte_addr)] = data; }
@@ -1729,25 +1775,7 @@ void Ppu::StepObjPipeline(bool suppress_graphics_word) {
     obj_fetched_count_[(v_ + 1U) & 1U] = 0;
     obj_output_ = obj_pixel_lines_[v_ & 1U].data();
     obj_output_ready_ = false;
-    // Priority rotation. Anomie's register doc ("Sprite Priority": "take the
-    // current internal OAM word address (not affected by OAM Address
-    // Invalidation)") makes the rotation point the CPU-visible address, which
-    // is what oam_byte_addr_ holds while rendering; the internal address that
-    // hardware invalidates during a scanline is tracked separately in #13.
-    //
-    // The same paragraph documents one oddity: when the address sits on the
-    // last byte of a 4-byte sprite record, the first sprite becomes
-    // ((address >> 2) + Y) & 0x7F for line Y instead of a fixed index, so the
-    // rotation point advances with the rendered line. Worked example: all 128
-    // 8x8 sprites at Y=63, $8000 to $2102/$2103, then three reads of $2138 —
-    // sprites 63-70 take priority on successive scanlines.
-    if (!oam_priority_rotation_) {
-      obj_first_ = 0;
-    } else {
-      uint32_t first = static_cast<uint32_t>(oam_byte_addr_) >> 2U;
-      if ((oam_byte_addr_ & 0x03U) == 0x03U) first += v_;
-      obj_first_ = static_cast<uint8_t>(first & 0x7FU);
-    }
+    obj_first_ = FirstObjIndex();
     if (v_ >= VblankStartLine()) {
       obj_next_dot_ = sppu::regs::kDotsPerLine;
       return;
@@ -1767,6 +1795,9 @@ void Ppu::StepObjPipeline(bool suppress_graphics_word) {
     } else {
       obj_next_dot_ = dot == 255U ? kObjFetchStart : dot + 1U;
       if (forced_blank_) return;
+      // The even-dot rejection above is valid in either mode. Sample
+      // SETINI on the range check, before consuming a sprite slot.
+      if (obj_interlace_ && static_cast<uint8_t>(v_ - obj_position_.y) >= obj_position_.height / 2U) return;
       if (obj_selected_count_ == kObjLineCap) {
         obj_range_over_ = true;
         obj_next_dot_ = kObjFetchStart;
@@ -1798,6 +1829,7 @@ void Ppu::StepObjPipeline(bool suppress_graphics_word) {
         while (obj_fetch_column_ < columns) {
           const int32_t x = obj_position_.x + obj_fetch_column_ * 8;
           if (obj_position_.x == -256 || (x > -8 && x < 256)) {
+            obj_last_fetch_ = obj_selected_[obj_fetch_remaining_ - 1U];
             obj_fetch_position_valid_ = true;
             return;
           }
@@ -1826,6 +1858,9 @@ void Ppu::PrepareObjTile() {
   const uint32_t tile = ReadOamByte(static_cast<uint16_t>(base + 2U));
   const uint32_t attr = ReadOamByte(static_cast<uint16_t>(base + 3U));
   uint32_t row = static_cast<uint8_t>(v_ - obj_position_.y);
+  // Wrap in OAM coordinates first. Both fields cover the same lines,
+  // but sample alternate source rows even with screen interlace off.
+  if (obj_interlace_) row = row * 2U + static_cast<uint32_t>(field_);
   // Rectangular OBJ flips each square half separately, as on hardware.
   if ((attr & sppu::regs::kObjAttrVflipMask) != 0U) row ^= obj_position_.width - 1U;
   const bool hflip = (attr & sppu::regs::kObjAttrHflipMask) != 0U;

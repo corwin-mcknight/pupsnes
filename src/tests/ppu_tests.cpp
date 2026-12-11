@@ -1498,7 +1498,6 @@ TEST_CASE("Mode 3 follows every adjacent BG and OBJ priority boundary on both sc
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
   TimeMasterT now = 1;
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0xE3U, 4U, now);       // BG1: red 4.
   WriteCgramWord(snes, 0x32U, 0x1000U, now);  // BG2 palette 3: blue 4.
@@ -1526,6 +1525,7 @@ TEST_CASE("Mode 3 follows every adjacent BG and OBJ priority boundary on both sc
                        static_cast<uint8_t>((static_cast<uint32_t>(kObjPriorities[column]) << 4U) | 0x08U), now);
     }
   }
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x08U, now++);
   BusWrite(snes, sppu::regs::kBg2Sc, 0x0CU, now++);
@@ -1536,7 +1536,7 @@ TEST_CASE("Mode 3 follows every adjacent BG and OBJ priority boundary on both sc
   BusWrite(snes, sppu::regs::kCgadsub, 0x3FU, now++);
   REQUIRE(now < 1452U);
 
-  // Inspect the settled frame: sprite 0 was already sampled during setup on line 0.
+  // Inspect the settled frame after line-zero setup.
   ppu.CatchUpTo(2U * kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
   // Identical main/sub winners add to twice the selected channel.
@@ -1554,7 +1554,6 @@ TEST_CASE("Mode 3 zero BG1 pixels expose BG2 OBJ and backdrop despite palette bi
     Ppu& ppu = snes.GetPpu();
     ppu.Reset();
     TimeMasterT now = 1;
-    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
     WriteCgramWord(snes, 0U, 0x001FU, now);
     WriteCgramWord(snes, 0x32U, 0x03E0U, now);
@@ -1570,6 +1569,7 @@ TEST_CASE("Mode 3 zero BG1 pixels expose BG2 OBJ and backdrop despite palette bi
     WriteVramWord(snes, 0x0800U, 0x3C00U, now);  // BG1 high, palette 7, zero at x=0..2.
     WriteVramWord(snes, 0x0C00U, 0x0C00U, now);  // BG2 low, palette 3.
     WriteOamLowEntry(snes, 0U, 0U, 0U, 1U, 0U, now);
+    BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
     BusWrite(snes, sppu::regs::kBgmode, 0x03U, now++);
     BusWrite(snes, sppu::regs::kBg1Sc, 0x08U, now++);
     BusWrite(snes, sppu::regs::kBg2Sc, 0x0CU, now++);
@@ -1578,7 +1578,7 @@ TEST_CASE("Mode 3 zero BG1 pixels expose BG2 OBJ and backdrop despite palette bi
     BusWrite(snes, sppu::regs::kTm, 0x13U, now++);
     REQUIRE(now < 1452U);
 
-    // Inspect the settled frame: sprite 0 was already sampled during setup on line 0.
+    // Inspect the settled frame after line-zero setup.
     ppu.CatchUpTo(2U * kFrameEndNtsc);
     const FrameBufferView view = ppu.BuildFrontView();
     REQUIRE(view.pixels[0] == 0x03E0U);  // BG2 remains indexed even with direct color enabled.
@@ -2224,6 +2224,7 @@ TEST_CASE("Offset modes preserve every adjacent BG and OBJ priority boundary on 
   for (uint8_t mode : {uint8_t{2U}, uint8_t{4U}}) {
     CAPTURE(mode);
     OffsetFixture f(mode);
+    f.Write(sppu::regs::kInidisp, 0x8F);
     WriteCgramWord(f.snes, mode == 2U ? 13U : 0xE3U, 4U, f.now);
     WriteCgramWord(f.snes, mode == 2U ? 0x32U : 0x0EU, 0x1000U, f.now);
     WriteCgramWord(f.snes, 0xC1U, 0x0080U, f.now);
@@ -2245,6 +2246,7 @@ TEST_CASE("Offset modes preserve every adjacent BG and OBJ priority boundary on 
                          static_cast<uint8_t>((static_cast<uint32_t>(kObjPriorities[column]) << 4U) | 0x08U), f.now);
       }
     }
+    f.Write(sppu::regs::kInidisp, 0x0F);
     f.Write(sppu::regs::kTm, 0x13U);
     f.Write(sppu::regs::kTs, 0x13U);
     f.Write(sppu::regs::kCgwsel, 2U);
@@ -2914,7 +2916,6 @@ TEST_CASE("OBJ basic 8x8 sprite renders at sprite position", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);     // backdrop = black
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // OBJ palette 0 color 1 = red
@@ -2929,6 +2930,7 @@ TEST_CASE("OBJ basic 8x8 sprite renders at sprite position", "[unit][ppu]") {
   BusWrite(snes, sppu::regs::kObsel, 0x00U, now++);
   // OBJ 0: x=10, y=20, tile=1, attr palette=0, no flip, priority=0.
   WriteOamLowEntry(snes, 0U, 10U, 20U, 1U, 0x00U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -2952,7 +2954,6 @@ TEST_CASE("OBJ hflip + vflip mirror the 8x8 sprite", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // red
@@ -2969,6 +2970,7 @@ TEST_CASE("OBJ hflip + vflip mirror the 8x8 sprite", "[unit][ppu]") {
   BusWrite(snes, sppu::regs::kObsel, 0x00U, now++);
   // attr bit 6 = X-flip, bit 7 = Y-flip → 0xC0.
   WriteOamLowEntry(snes, 0U, 30U, 40U, 1U, 0xC0U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -2989,7 +2991,6 @@ TEST_CASE("OBJ 16x16 large sprite picks the right 8x8 sub-tile", "[unit][ppu]") 
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // TL = red
@@ -3014,6 +3015,7 @@ TEST_CASE("OBJ 16x16 large sprite picks the right 8x8 sub-tile", "[unit][ppu]") 
   WriteOamLowEntry(snes, 0U, 50U, 60U, 0x02U, 0x00U, now);
   // Set OBJ 0 large bit (size = 1 in high table).
   WriteOamHighGroupByte(snes, 0U, 0x02U, now);  // bit 1 = OBJ 0 size
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -3035,7 +3037,6 @@ TEST_CASE("OBJ priority 3 renders above BG1 priority-1 tile in Mode 1", "[unit][
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);     // BG1 color 1 = red
@@ -3057,6 +3058,7 @@ TEST_CASE("OBJ priority 3 renders above BG1 priority-1 tile in Mode 1", "[unit][
   BusWrite(snes, sppu::regs::kObsel, 0x02U, now++);
   // OBJ 0: x=20, y=30, tile=1, attr priority=3 (bits 5:4 = 0b11), palette 0.
   WriteOamLowEntry(snes, 0U, 20U, 30U, 1U, 0x30U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -3083,7 +3085,6 @@ TEST_CASE("OBJ priority 0 renders below BG1 priority-1 tile in Mode 1", "[unit][
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 1U, 0x001FU, now);     // BG1 red
@@ -3100,6 +3101,7 @@ TEST_CASE("OBJ priority 0 renders below BG1 priority-1 tile in Mode 1", "[unit][
   BusWrite(snes, sppu::regs::kObsel, 0x02U, now++);
   // OBJ 0: priority 0 (attr bits 5:4 = 0).
   WriteOamLowEntry(snes, 0U, 20U, 30U, 1U, 0x00U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
@@ -3123,7 +3125,6 @@ TEST_CASE("OBJ overlap: lowest OAM index wins among covering sprites", "[unit][p
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // OBJ 0 → red
@@ -3138,6 +3139,7 @@ TEST_CASE("OBJ overlap: lowest OAM index wins among covering sprites", "[unit][p
   WriteOamLowEntry(snes, 0U, 40U, 40U, 1U, 0x00U, now);
   // OBJ 1 (higher index, same position): palette 1 (attr bits 3:1 = 0b001 → 0x02).
   WriteOamLowEntry(snes, 1U, 40U, 40U, 1U, 0x02U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -3155,7 +3157,6 @@ TEST_CASE("OBJ TM bit 4 disables sprites globally", "[unit][ppu]") {
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x7FFFU, now);     // backdrop = white
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // would-be OBJ red
@@ -3166,6 +3167,7 @@ TEST_CASE("OBJ TM bit 4 disables sprites globally", "[unit][ppu]") {
 
   BusWrite(snes, sppu::regs::kObsel, 0x00U, now++);
   WriteOamLowEntry(snes, 0U, 60U, 60U, 1U, 0x00U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   // TM = 0 → no main-screen layers, including OBJ.
@@ -3183,7 +3185,6 @@ TEST_CASE("OBJ color index 0 is transparent and falls through to backdrop", "[un
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x7C1FU, now);     // backdrop magenta
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // OBJ color 1 (unused)
@@ -3194,6 +3195,7 @@ TEST_CASE("OBJ color index 0 is transparent and falls through to backdrop", "[un
 
   BusWrite(snes, sppu::regs::kObsel, 0x00U, now++);
   WriteOamLowEntry(snes, 0U, 70U, 70U, 1U, 0x00U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -3515,7 +3517,6 @@ TEST_CASE("Every BG priority competes with every OBJ priority on both screens", 
           Ppu& ppu = snes.GetPpu();
           ppu.Reset();
           TimeMasterT now = 1;
-          BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
           BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
           const uint8_t bg_palette = mode == 0U ? static_cast<uint8_t>(bg * 32U + 1U) : 1U;
           WriteCgramWord(snes, bg_palette, 7U, now);
@@ -3535,6 +3536,7 @@ TEST_CASE("Every BG priority competes with every OBJ priority on both screens", 
           WriteOamLowEntry(snes, 0U, 0U, 0U, 1U,
                            static_cast<uint8_t>((static_cast<unsigned>(obj_priority) << 4U) | 0x08U), now);
           WriteOamHighGroupByte(snes, 0U, 0U, now);
+          BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
           BusWrite(snes, sppu::regs::kBgmode, mode, now++);
           const uint8_t mask = static_cast<uint8_t>((1U << bg) | sppu::regs::kTmObjMask);
           BusWrite(snes, sppu::regs::kTm, mask, now++);
@@ -3757,7 +3759,6 @@ TEST_CASE("OBJ list latched per scanline — mid-line OAM write does not unrende
   ppu.Reset();
   TimeMasterT now = 1;
 
-  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
   BusWrite(snes, sppu::regs::kVmain, 0x80U, now++);
   WriteCgramWord(snes, 0U, 0x0000U, now);     // backdrop = black
   WriteCgramWord(snes, 0x81U, 0x001FU, now);  // OBJ palette 0 color 1 = red
@@ -3768,9 +3769,10 @@ TEST_CASE("OBJ list latched per scanline — mid-line OAM write does not unrende
   WriteTile4bpp(snes, 0x0000U, 1U, solid_red, now);
 
   BusWrite(snes, sppu::regs::kObsel, 0x00U, now++);
-  // OBJ 0: 8x8 sprite at screen (10, 20). H range of sprite = 32..39 on
+  // OBJ 18: 8x8 sprite at screen (10, 20). H range of sprite = 32..39 on
   // dot grid; V = 21 (screen_y=20 → V=1+20=21).
-  WriteOamLowEntry(snes, 0U, 10U, 20U, 1U, 0x00U, now);
+  WriteOamLowEntry(snes, 18U, 10U, 20U, 1U, 0x00U, now);
+  BusWrite(snes, sppu::regs::kInidisp, 0x0FU, now++);
 
   BusWrite(snes, sppu::regs::kBgmode, 0x01U, now++);
   BusWrite(snes, sppu::regs::kTm, sppu::regs::kTmObjMask, now++);
@@ -3781,11 +3783,9 @@ TEST_CASE("OBJ list latched per scanline — mid-line OAM write does not unrende
   // dots from H=22..34 inclusive emitted, so target = 28732 + 13*4 = 28784.
   ppu.CatchUpTo(28784U);
 
-  // Mid-line OAM write to move OBJ 0 to Y=100 (off the current line). All
-  // other fields kept the same. The Y byte (OAM offset 1) commits at the
-  // second OAMDATA write inside WriteOamLowEntry.
-  TimeMasterT mid = 28786U;
-  WriteOamLowEntry(snes, 0U, 10U, 100U, 1U, 0x00U, mid);
+  // At dot 36, the active port targets OBJ 18. Move it off the line.
+  BusWrite(snes, sppu::regs::kOamData, 10U, 28788U);
+  BusWrite(snes, sppu::regs::kOamData, 100U, 28792U);
 
   ppu.CatchUpTo(kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
@@ -4012,6 +4012,7 @@ TEST_CASE("Mode 7 EXTBG and OBJ priorities resolve independently on both screens
           for (bool sub : {false, true}) {
             CAPTURE(extbg, bg_mask, priority, texel, sub);
             Mode7Fixture f;
+            f.Write(sppu::regs::kInidisp, 0x8F);
             f.VramByte(8, true, texel);
             WriteCgramWord(f.snes, 1, 3, f.now);
             WriteCgramWord(f.snes, 129, 7, f.now);
@@ -4023,6 +4024,7 @@ TEST_CASE("Mode 7 EXTBG and OBJ priorities resolve independently on both screens
             WriteTile4bpp(f.snes, 0x4000, 0, tile, f.now);
             WriteOamLowEntry(f.snes, 0, 0, 0, 0, static_cast<uint8_t>((static_cast<uint32_t>(priority) << 4U) | 8U),
                              f.now);
+            f.Write(sppu::regs::kInidisp, 0x0F);
             f.Write(sppu::regs::kSetini, extbg ? 0x40 : 0);
             f.Write(sppu::regs::kTm, sub ? 0 : static_cast<uint8_t>(bg_mask | 0x10U));
             if (sub) {
@@ -4526,7 +4528,9 @@ TEST_CASE("Clipping keeps the original BG and OBJ palette math eligibility", "[u
     WindowFixture f;
     if (source == 2U) {
       WriteCgramWord(f.snes, 0xC1, 20, f.now);
+      f.Write(sppu::regs::kInidisp, 0x8F);
       WriteOamLowEntry(f.snes, 0, 64, WindowFixture::kY, 1, 8, f.now);
+      f.Write(sppu::regs::kInidisp, 0x0F);
     }
     f.Write(sppu::regs::kTm, source == 0U ? 1U : 16U);
     f.Write(sppu::regs::kCgadsub, source == 0U ? 0x41U : 0x50U);
@@ -4577,8 +4581,11 @@ TEST_CASE("OBJ window masking does not postpone the scanline OAM snapshot", "[un
   f.Select(4, 2, 0);
   f.Write(sppu::regs::kWh0, 0);
   f.Write(sppu::regs::kWh1, 66);
-  f.now = WindowFixture::kLine + (22U + 64U) * 4U;
+  // Complete the forced-blank update before the masked pixels.
+  f.now = WindowFixture::kLine + (22U + 60U) * 4U;
+  f.Write(sppu::regs::kInidisp, 0x8F);
   WriteOamLowEntry(f.snes, 0, 64, 100, 1, 0, f.now);
+  f.Write(sppu::regs::kInidisp, 0x0F);
   f.Render();
   REQUIRE(f.Pixel(65) == 1);
   REQUIRE(f.Pixel(67) == 15);
@@ -4680,6 +4687,8 @@ TEST_CASE("OBJ rotation follows OAM port increments and VBlank address reload", 
     for (int i = 0; i < 4; ++i) (void)BusRead(f.snes, sppu::regs::kRdOam, f.now++);
   }
   SECTION("write increments") {
+    // Write while the scanner is away from the two competing sprites.
+    f.now = 10U * 1364U + 120U * 4U;
     for (int i = 0; i < 4; ++i) f.Write(sppu::regs::kOamData, f.oam[static_cast<std::size_t>(i)]);
   }
   f.Render();
@@ -4864,7 +4873,134 @@ TimeMasterT ObjDotTime(uint32_t line, uint32_t dot) {
   return line * 1364U + dot * 4U + (dot > 323U ? 2U : 0U) + (dot > 327U ? 2U : 0U);
 }
 
+// The first two pixels identify the source tile row and its local Y, so
+// adjacent fields, tile crossings and the two halves of tall OBJ are distinct.
+void WriteObjRowMarkers(ObjLimitFixture& f) {
+  for (uint8_t tile = 0; tile < 8U; ++tile) {
+    uint8_t pixels[64]{};
+    for (uint8_t y = 0; y < 8U; ++y) {
+      pixels[y * 8U] = static_cast<uint8_t>(tile + 1U);
+      pixels[y * 8U + 1U] = static_cast<uint8_t>(y + 1U);
+    }
+    WriteTile4bpp(f.snes, 0U, static_cast<uint16_t>(tile * 16U), pixels, f.now);
+  }
+}
+
+void CheckObjRow(const ObjLimitFixture& f, uint32_t x, uint32_t y, uint32_t source) {
+  CAPTURE(x, y, source);
+  REQUIRE(f.Pixel(x, y) == source / 8U + 1U);
+  REQUIRE(f.Pixel(x + 1U, y) == source % 8U + 1U);
+}
+
 }  // namespace
+
+TEST_CASE("OBJ fields alternate source rows within each flipped square", "[unit][ppu][obj-interlace]") {
+  struct Size {
+    uint32_t width;
+    uint32_t height;
+  };
+  constexpr Size sizes[8][2] = {
+      {{8, 8}, {16, 16}},   {{8, 8}, {32, 32}},   {{8, 8}, {64, 64}},   {{16, 16}, {32, 32}},
+      {{16, 16}, {64, 64}}, {{32, 32}, {64, 64}}, {{16, 32}, {32, 64}}, {{16, 32}, {32, 32}},
+  };
+  for (uint8_t mode = 0; mode < 8U; ++mode) {
+    ObjLimitFixture f;
+    WriteObjRowMarkers(f);
+    for (uint8_t i = 0; i < 4U; ++i) {
+      f.Sprite(i, static_cast<int16_t>(64 * i), i >= 2U, 0, (i & 1U) ? 0x80U : 0U);
+    }
+    f.Write(sppu::regs::kSetini, 2U);
+    f.Start(mode);
+    for (uint32_t field = 0; field < 2U; ++field) {
+      CAPTURE(mode, field);
+      f.snes.GetPpu().CatchUpTo((field + 1U) * kFrameEndNtsc);
+      for (uint32_t i = 0; i < 4U; ++i) {
+        const auto [width, height] = sizes[mode][i / 2U];
+        for (uint32_t row = field; row < height; row += 2U) {
+          const auto square = row / width * width;
+          const auto flipped = square + width - 1U - row % width;
+          CheckObjRow(f, 64U * i, f.kY + row / 2U, (i & 1U) ? flipped : row);
+        }
+        REQUIRE(f.Pixel(64U * i, f.kY + height / 2U) == 0U);
+      }
+    }
+  }
+}
+
+TEST_CASE("OBJ wrap uses eight-bit Y before field expansion independently of screen mode",
+          "[unit][ppu][obj-interlace]") {
+  for (uint8_t mode = 0; mode < 4U; ++mode) {
+    ObjLimitFixture f;
+    WriteObjRowMarkers(f);
+    f.Sprite(0, 0, false, 0, 0, 254);
+    f.Sprite(1, 8, false, 0, 0x80, 254);
+    f.Write(sppu::regs::kSetini, mode);
+    f.Start();
+    // Setup finishes after the initial line zero. Observe the next two fields.
+    for (uint32_t frame : {2U, 3U}) {
+      CAPTURE(mode, frame);
+      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc);
+      const bool interlace = (mode & 2U) != 0U;
+      const auto first = interlace ? (frame == 2U ? 5U : 4U) : 2U;
+      CheckObjRow(f, 0, 0, first);
+      CheckObjRow(f, 8, 0, 7U - first);
+      REQUIRE(f.Pixel(0, interlace ? 2U : 6U) == 0U);
+    }
+  }
+}
+
+TEST_CASE("OBJ interlace samples range before limits and row at tile address setup", "[unit][ppu][obj-interlace]") {
+  SECTION("the range check samples SETINI after position") {
+    for (uint32_t dot : {1U, 2U}) {
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      for (uint8_t i = 0; i < 33U; ++i) f.Sprite(i, 0, true, 0, 0, 32);
+      f.Start(0, 0, false, true);
+      f.now = ObjDotTime(39, 340);
+      f.Write(sppu::regs::kInidisp, 0x0FU);
+      f.now = ObjDotTime(40, dot);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.now = ObjDotTime(40, 256);
+      f.Write(sppu::regs::kSetini, 0U);  // Fetch normally after selection.
+      REQUIRE(f.Flags(ObjDotTime(41, 0)) == 0U);
+      f.Render();
+      REQUIRE(f.Pixel(0) == (dot == 1U ? 0U : 2U));
+    }
+  }
+  SECTION("switching after address setup leaves the sampled row intact") {
+    for (uint32_t dot : {271U, 272U}) {
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      f.Sprite(0, 0);
+      f.Start();
+      f.now = ObjDotTime(42, dot);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.Render();
+      CheckObjRow(f, 0, 42, dot == 271U ? 4U : 2U);
+      CheckObjRow(f, 0, 43, 6U);
+      REQUIRE(f.Pixel(0, 44) == 0U);
+    }
+  }
+}
+
+TEST_CASE("OBJ interlace keeps both overflow limits and reverse fetch order", "[unit][ppu][obj-interlace]") {
+  ObjLimitFixture f;
+  for (uint8_t i = 0; i < 33U; ++i) f.Sprite(i, 0, true);
+  f.Sprite(14, 32, true);  // Would need tile 35.
+  f.Sprite(15, 64, true);  // Last two slots after fetching sprites 31..16.
+  f.Sprite(32, 96, true);  // Outside the 32 selected indices.
+  f.Write(sppu::regs::kSetini, 2U);
+  f.Start();
+  for (uint32_t field = 0; field < 2U; ++field) {
+    CAPTURE(field);
+    REQUIRE(f.Flags(field * 262U * 1364U + f.kAfterLine) == 0xC0U);
+    f.snes.GetPpu().CatchUpTo((field + 1U) * kFrameEndNtsc);
+    REQUIRE(f.Pixel(32) == 0U);
+    REQUIRE(f.Pixel(64) == 1U);
+    REQUIRE(f.Pixel(72) == 2U);
+    REQUIRE(f.Pixel(96) == 0U);
+  }
+}
 
 TEST_CASE("OBJ range-over asserts during the preceding line's 33rd selection", "[unit][ppu][obj-timing]") {
   ObjLimitFixture f;
@@ -4894,10 +5030,14 @@ TEST_CASE("OBJ selection retains indices and fetch resamples OAM before latching
   f.Start();
   // Selection already found sprite 0. Fetch must consume its later X/tile.
   f.now = ObjDotTime(40, 100);
+  f.Write(sppu::regs::kInidisp, 0x8F);
   WriteOamLowEntry(f.snes, 0, 80, 40, 1, 0, f.now);
+  f.Write(sppu::regs::kInidisp, 0x0F);
   // After the fetch window, changes must leave the prepared line intact.
-  f.now = ObjDotTime(41, 0) + 1U;
+  f.now = ObjDotTime(41, 4);
+  f.Write(sppu::regs::kInidisp, 0x8F);
   WriteOamLowEntry(f.snes, 0, 120, 40, 2, 0, f.now);
+  f.Write(sppu::regs::kInidisp, 0x0F);
   f.Render();
   REQUIRE(f.Pixel(40) == 0U);
   REQUIRE(f.Pixel(80) == 2U);
@@ -4911,7 +5051,9 @@ TEST_CASE("OBJ changes after selection cannot add a sprite to the prepared line"
   f.Sprite(0, 40, false, 0, 0, 100);  // Vertically absent at selection.
   f.Start();
   f.now = ObjDotTime(40, 100);
+  f.Write(sppu::regs::kInidisp, 0x8F);
   WriteOamLowEntry(f.snes, 0, 40, 40, 0, 0, f.now);
+  f.Write(sppu::regs::kInidisp, 0x0F);
   f.Render();
   REQUIRE(f.Pixel(40) == 0U);
   REQUIRE(f.Pixel(40, 41) == 1U);
@@ -5092,5 +5234,209 @@ TEST_CASE("OBJ pipeline catch-up partitioning preserves fetched output and statu
   sliced->Render();
   for (uint32_t y = 0; y < 224U; ++y) {
     for (uint32_t x = 0; x < 256U; ++x) REQUIRE(whole->Pixel(x, y) == sliced->Pixel(x, y));
+  }
+}
+
+TEST_CASE("Active OAM reads follow the scan and reverse fetch with CPU byte phase", "[unit][ppu][oam]") {
+  ObjLimitFixture f;
+  f.Sprite(8, 17);
+  f.Sprite(44, 91, true, 0, 0, 32);
+  f.Sprite(127, 123, false, 0, 0, 90);
+  f.Start();
+  auto read = [&](uint32_t line, uint32_t dot) {
+    return BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(line, dot)).data;
+  };
+  REQUIRE(read(40, 16) == 17U);
+  REQUIRE(read(40, 17) == 40U);
+  REQUIRE(read(40, 254) == 123U);
+  REQUIRE(read(40, 255) == 90U);
+  // Two tile slots for sprite 44, then one for 8. HBlank retains 8.
+  REQUIRE(read(40, 270) == 91U);
+  REQUIRE(read(40, 271) == 32U);
+  REQUIRE(read(40, 272) == 91U);
+  REQUIRE(read(40, 273) == 32U);
+  REQUIRE(read(40, 274) == 17U);
+  REQUIRE(read(40, 300) == 40U);
+  REQUIRE(read(40, 339) == 17U);
+  REQUIRE(read(48, 257) == 40U);
+  REQUIRE(read(48, 300) == 17U);
+  REQUIRE(f.snes.GetPpu().GetOamByteAddr() == 13U);
+  REQUIRE(f.snes.GetPpu().GetOamByteAddrReload() == 0U);
+}
+
+TEST_CASE("Active OAM writes change only selected XY pairs and their high bytes", "[unit][ppu][oam]") {
+  for (bool sliced : {false, true}) {
+    CAPTURE(sliced);
+    ObjLimitFixture f;
+    f.Sprite(8, 17, false, 3, 0x30);
+    f.Sprite(44, 91, false, 4, 0x80);
+    f.Start();
+    f.now = ObjDotTime(40, 4);
+    SetOamByteAddress(f.snes, 0x3FEU, f.now);
+    // Even write to sprite 4, odd write to 8. The latch travels with the
+    // CPU phase. The physical high byte changes separately on each write.
+    BusWrite(f.snes, sppu::regs::kOamData, 87, ObjDotTime(40, 8));
+    BusWrite(f.snes, sppu::regs::kOamData, 40, ObjDotTime(40, 16));
+    f.oam[513] = 87;
+    f.oam[32] = 87;
+    // Sprite 44 is first in reverse order. A later single write after
+    // fetch updates only the retained high byte of sprite 8.
+    BusWrite(f.snes, sppu::regs::kOamData, 88, ObjDotTime(40, 270));
+    BusWrite(f.snes, sppu::regs::kOamData, 52, ObjDotTime(40, 271));
+    BusWrite(f.snes, sppu::regs::kOamData, 0xDA, ObjDotTime(40, 323) + 2U);
+    f.oam[176] = 88;
+    f.oam[177] = 52;
+    f.oam[523] = 52;
+    f.oam[514] = 0xDA;
+    auto& ppu = f.snes.GetPpu();
+    if (sliced) {
+      for (auto t = ObjDotTime(40, 0); t < ObjDotTime(40, 340); ++t) ppu.CatchUpTo(t);
+    }
+    f.now = ObjDotTime(40, 340);
+    ppu.CatchUpTo(f.now);
+    REQUIRE(ppu.GetOamByteAddr() == 3U);
+    REQUIRE(ppu.GetOamByteAddrReload() == 0x3FEU);
+    f.Write(sppu::regs::kInidisp, 0x8F);
+    SetOamByteAddress(f.snes, 0, f.now);
+    for (std::size_t i = 0; i < f.oam.size(); ++i) {
+      CAPTURE(i);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == f.oam[i]);
+    }
+  }
+}
+
+TEST_CASE("OAM reads preserve the active write latch across forced blank", "[unit][ppu][oam]") {
+  ObjLimitFixture f;
+  f.Sprite(12, 23);
+  f.Start();
+  f.now = ObjDotTime(40, 24);
+  f.Write(sppu::regs::kOamData, 0x64);
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 40U);
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 23U);
+  f.Write(sppu::regs::kInidisp, 0x8F);
+  f.Write(sppu::regs::kOamData, 0xAB);
+  SetOamByteAddress(f.snes, 2, f.now);
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 0x64U);
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 0xABU);
+}
+
+TEST_CASE("OAM resumes CPU addressing at VBlank and reloads on first-line unblank", "[unit][ppu][oam]") {
+  for (bool overscan : {false, true}) {
+    for (bool blank : {false, true}) {
+      CAPTURE(overscan, blank);
+      ObjLimitFixture f;
+      f.Sprite(3, 77, false, 2, 3, 52);
+      f.Write(sppu::regs::kSetini, overscan ? sppu::regs::kSetiniOverscanMask : 0U);
+      f.Start(0, 3);
+      const uint32_t line = overscan ? 240U : 225U;
+      f.now = ObjDotTime(line - 1U, 320);
+      if (blank) {
+        f.Write(sppu::regs::kInidisp, 0x8F);
+        REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 77U);
+        REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(line, 0)).data == 52U);
+        BusWrite(f.snes, sppu::regs::kInidisp, 0x0F, ObjDotTime(line, 1));
+      } else {
+        (void)BusRead(f.snes, sppu::regs::kRdOam, f.now++);
+      }
+      f.now = ObjDotTime(line, 2);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 77U);
+      f.Write(sppu::regs::kOamData, 0x45);
+      SetOamByteAddress(f.snes, 12, f.now);
+      (void)BusRead(f.snes, sppu::regs::kRdOam, f.now++);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 0x45U);
+    }
+  }
+}
+
+TEST_CASE("A redirected XY commit reaches the current position sample only before it runs", "[unit][ppu][oam]") {
+  for (uint32_t dot : {16U, 17U}) {
+    CAPTURE(dot);
+    ObjLimitFixture f;
+    f.Sprite(8, 17, false, 0, 0, 100);
+    f.Start();
+    BusWrite(f.snes, sppu::regs::kOamData, 87, ObjDotTime(40, 8));
+    BusWrite(f.snes, sppu::regs::kOamData, 40, ObjDotTime(40, dot));
+    f.Render();
+    REQUIRE(f.Pixel(87) == (dot == 16U ? 1U : 0U));
+    REQUIRE(f.Pixel(87, 41) == 1U);
+  }
+}
+
+TEST_CASE("OAM scan wraps from the line's rotated start despite address writes", "[unit][ppu][oam]") {
+  ObjLimitFixture f;
+  f.Sprite(127, 75);
+  f.Sprite(0, 31);
+  f.Start(0, 127, true);
+  f.now = ObjDotTime(40, 0);
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 75U);
+  // Reset the CPU phase and change the rotation point after dot zero.
+  BusWrite(f.snes, sppu::regs::kOamAddL, 6, ObjDotTime(40, 1));
+  REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(40, 2)).data == 31U);
+  REQUIRE(f.snes.GetPpu().GetOamByteAddr() == 13U);
+}
+
+TEST_CASE("Interlaced OAM scan visits wrapped sprites that reverse fetch excludes", "[unit][ppu][oam][obj-interlace]") {
+  ObjLimitFixture f;
+  WriteObjRowMarkers(f);
+  f.Sprite(8, 16, false, 0, 0, 254);
+  f.Sprite(44, 64, false, 0, 0, 254);
+  f.Sprite(76, 96, false, 0, 0, 252);  // Distance four is outside either field.
+  f.Write(sppu::regs::kSetini, 2U);
+  f.Start();
+  // Skip the upload field. The odd NTSC field has one short line.
+  TimeMasterT start = 262U * 1364U;
+  for (uint32_t field : {1U, 0U}) {
+    CAPTURE(field);
+    auto read = [&](uint32_t line, uint32_t dot) {
+      return BusRead(f.snes, sppu::regs::kRdOam, start + ObjDotTime(line, dot)).data;
+    };
+    REQUIRE(read(0, 152) == 96U);
+    REQUIRE(read(0, 153) == 252U);
+    REQUIRE(read(0, 270) == 64U);
+    REQUIRE(read(0, 271) == 254U);
+    REQUIRE(read(0, 272) == 16U);
+    REQUIRE(read(0, 273) == 254U);
+    // Line two is empty. The last fetch of line one still drives the port.
+    REQUIRE(read(2, 300) == 16U);
+    REQUIRE(read(2, 301) == 254U);
+    start += 262U * 1364U - field * 4U;
+    f.snes.GetPpu().CatchUpTo(start);
+    CheckObjRow(f, 16, 0, 4U + field);
+    CheckObjRow(f, 64, 1, 6U + field);
+    REQUIRE(f.Pixel(96, 0) == 0U);
+    REQUIRE(f.Pixel(16, 2) == 0U);
+  }
+}
+
+TEST_CASE("Interlaced OAM fetch resumes after blank and replays XY commits around position setup",
+          "[unit][ppu][oam][obj-interlace]") {
+  for (bool sliced : {false, true}) {
+    for (uint32_t commit : {272U, 273U}) {
+      CAPTURE(sliced, commit);
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      f.Sprite(0, 120, false, 0, 0, 90);
+      f.Sprite(8, 16);
+      f.Sprite(44, 64, false, 0, 0, 38);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.Start();
+      f.now = ObjDotTime(40, 270);
+      f.Write(sppu::regs::kInidisp, 0x8FU);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 120U);
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, f.now++).data == 90U);
+      // Blank skipped the first setup slot. The next slot still targets 44.
+      f.now = ObjDotTime(40, 271);
+      f.Write(sppu::regs::kInidisp, 0x0FU);
+      f.Write(sppu::regs::kOamData, 88);
+      BusWrite(f.snes, sppu::regs::kOamData, 40, ObjDotTime(40, commit));
+      if (sliced) {
+        for (auto t = f.now; t < ObjDotTime(40, 274); ++t) f.snes.GetPpu().CatchUpTo(t);
+      }
+      REQUIRE(BusRead(f.snes, sppu::regs::kRdOam, ObjDotTime(40, 274)).data == 16U);
+      f.Render();
+      CheckObjRow(f, 16, 40, 0);
+      CheckObjRow(f, commit == 272U ? 88U : 64U, 40, commit == 272U ? 0U : 4U);
+      CheckObjRow(f, 88, 41, 2);
+    }
   }
 }
