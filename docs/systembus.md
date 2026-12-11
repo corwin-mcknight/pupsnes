@@ -74,7 +74,7 @@ For PPU registers, the contract is **writes queue, reads catch up**. APU port wr
 3. The target's next `tick()` replays the log in order as it advances time, interleaving replay with per-device work (dot emission for the PPU).
 4. Control returns immediately.
 
-Enqueues are monotonic in cycle because the CPU's master time advances monotonically. Overflow of a fixed-size log (e.g., the PPU's 16384 entries) triggers a synchronous soft-limit flush: the device drains up to the new entry's cycle before appending, so no write is lost.
+Enqueues are monotonic in cycle because the CPU's master time advances monotonically. When the PPU's 16,384-entry log fills, the PPU catches up to the incoming cycle and drains through the current dot's start. It compacts any later writes before appending the new entry. Only a synthetic burst filling the entire log after the start of a single unfinished dot forces a drain through the incoming cycle.
 
 ### Device API signatures
 

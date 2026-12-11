@@ -144,9 +144,9 @@ void Ppu::Reset() {
 
   cgadd_ = 0;
   cgram_write_latch_data_ = 0;
-  cgram_write_latch_high_ = false;
-  cgram_read_latch_data_ = 0;
-  cgram_read_latch_high_ = false;
+  cgram_high_ = false;
+  cgram_render_address_ = 0;
+  cgram_previous_address_ = 0;
 
   vmadd_ = 0;
   vmain_ = 0;
@@ -403,6 +403,18 @@ void Ppu::OnFrameEndSignal(TimeMasterT master_time) {
                                    [this](TimeMasterT t) { OnFrameEndSignal(t); });
 }
 
+uint8_t Ppu::CgramPortAddress(TimeMasterT cycle) const {
+  // A mid-dot write can drain at the next dot start or immediately on a
+  // register read. Sample the same palette address in either replay path.
+  const bool previous = cycle < local_time_ - partial_dot_cycles_;
+  if (h_ == 0U) return cgadd_;
+  const uint32_t dot = previous ? h_ - 1U : h_;
+  // ares/bsnes CGRAM arbitration spans master clocks [88,1096), a
+  // narrower interval than the output raster. See docs/cgram.md.
+  if (forced_blank_ || v_ == 0 || v_ >= VblankStartLine() || dot < 22U || dot >= 274U) return cgadd_;
+  return previous ? cgram_previous_address_ : cgram_render_address_;
+}
+
 MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
   // Lazy-replay contract: any write with cycle <= current_time must be
   // visible to this read. CatchUpTo stops exactly at the requested time,
@@ -451,12 +463,12 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       return ReadPpuBus(ppu1_read_latch_, value);
     }
     case sppu::regs::kRdCgram: {
-      const uint16_t word = (*cgram_)[cgadd_];
-      if (!cgram_read_latch_high_) {
-        cgram_read_latch_high_ = true;
+      const uint16_t word = (*cgram_)[CgramPortAddress(current_time)];
+      if (!cgram_high_) {
+        cgram_high_ = true;
         return ReadPpuBus(ppu2_read_latch_, static_cast<uint8_t>(word & 0xFFU));
       }
-      cgram_read_latch_high_ = false;
+      cgram_high_ = false;
       const uint8_t high_byte = static_cast<uint8_t>((word >> 8) & 0x7FU);
       cgadd_ = static_cast<uint8_t>(cgadd_ + 1U);
       return ReadPpuBus(ppu2_read_latch_, high_byte, 0x7FU);
@@ -548,14 +560,19 @@ FrameBufferView Ppu::BuildFrontView() const {
 
 bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t prior_bus_data) {
   if (pending_writes_count_ >= kPendingWriteLogSize) {
-    // Soft-limit flush: the log filled without any intervening read/catch-up
-    // draining it. Apply everything synchronously up to the new entry's
-    // cycle so no write is lost. Because enqueues are monotonic in cycle,
-    // all queued entries have cycle <= this one and the drain clears the
-    // whole log. The pixel-accurate replay timing for any pixels the dot
-    // loop hasn't yet emitted is traded away here — this is a fail-safe,
-    // not the hot path.
-    DrainPendingWritesUpTo(cycle);
+    // Replay completed dots at their own beam positions. Only writes through
+    // the current dot's start can be applied without changing its pixel.
+    CatchUpTo(cycle);
+    DrainPendingWritesUpTo(local_time_ - partial_dot_cycles_);
+    if (pending_writes_cursor_ != 0) {
+      auto first = pending_writes_->begin();
+      std::move(first + pending_writes_cursor_, first + pending_writes_count_, first);
+      pending_writes_count_ -= pending_writes_cursor_;
+      pending_writes_cursor_ = 0;
+    } else if (pending_writes_count_ == kPendingWriteLogSize) {
+      // Synthetic callers can enqueue a full log within one partial dot.
+      DrainPendingWritesUpTo(cycle);
+    }
   }
   (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data, prior_bus_data};
   return true;
@@ -853,7 +870,7 @@ Ppu::ResolvedScreens Ppu::ResolveMode7Screens(uint32_t screen_x, uint32_t screen
       // BBGGGRRR -> BB000 GGG00 RRR00. EXTBG BG2 always uses CGRAM.
       color = static_cast<uint16_t>(((index & 0x07U) << 2U) | ((index & 0x38U) << 4U) | ((index & 0xC0U) << 7U));
     }
-    return {color, layer, layer == 4U && (index & 0x40U) != 0U};
+    return {color, layer, layer == 4U && (index & 0x40U) != 0U, index};
   };
   return {resolve(main_mask), resolve(sub_mask)};
 }
@@ -932,8 +949,8 @@ Ppu::ResolvedScreens Ppu::ResolveScreenPixels(uint32_t screen_x, uint32_t screen
     }
   }
   // OBJ palette 4..7 are math-eligible; BG/backdrop never use this flag.
-  return {{main_color, main_layer, main_layer == 4U && (main_index & 0x40U) != 0U},
-          {sub_color, sub_layer, sub_layer == 4U && (sub_index & 0x40U) != 0U}};
+  return {{main_color, main_layer, main_layer == 4U && (main_index & 0x40U) != 0U, main_index},
+          {sub_color, sub_layer, sub_layer == 4U && (sub_index & 0x40U) != 0U, sub_index}};
 }
 
 void Ppu::RebuildWindowLogic() {
@@ -1042,6 +1059,8 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
                                      ? static_cast<uint8_t>(inidisp_window_glitch_ & sppu::regs::kInidispBrightnessMask)
                                      : brightness_;
 
+  cgram_previous_address_ = cgram_render_address_;
+  if (h == 0U) cgram_render_address_ = 0;
   uint16_t color = 0;
   if (in_visible_h && in_visible_v && !blank_now) {
     const uint32_t screen_x = h - sppu::regs::kVisibleHStart;
@@ -1053,8 +1072,12 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
             : 0U;
     const uint8_t main_mask =
         main_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & main_window_layers_));
+    const bool direct = (bg_mode_ == 3U || bg_mode_ == 4U || bg_mode_ == 7U) &&
+                        (cgwsel_ & sppu::regs::kCgwselDirectColorMask) != 0U;
+    // Direct color can expose the sub-screen lookup even with math off.
+    const bool use_sub = (cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U;
     const uint8_t sub_mask =
-        (cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U
+        use_sub || direct
             ? sub_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & sub_window_layers_))
             : 0U;
 
@@ -1067,6 +1090,12 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     }
 
     const ResolvedScreens screens = ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
+    // The DAC looks up sub then main. Direct-color BG1 bypasses CGRAM.
+    if (!direct || screens.main.layer_id != 0U) {
+      cgram_render_address_ = screens.main.palette_index;
+    } else if (screens.sub.layer_id != 0U) {
+      cgram_render_address_ = screens.sub.palette_index;
+    }
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
     color = BrightnessScale(composed, brightness_now);
@@ -1207,22 +1236,19 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
 
     case sppu::regs::kCgAdd:
       cgadd_ = data;
-      cgram_write_latch_high_ = false;
-      cgram_read_latch_high_ = false;
+      cgram_high_ = false;
       break;
     case sppu::regs::kCgData:
-      if (!cgram_write_latch_high_) {
+      if (!cgram_high_) {
         cgram_write_latch_data_ = data;
-        cgram_write_latch_high_ = true;
+        cgram_high_ = true;
       } else {
-        // Commit the full 15-bit BGR word. Bit 15 is forced to 0 — CGRAM
-        // words only have 15 meaningful bits (BGR555). fullsnes confirms the
-        // stored MSB reads back as 0.
+        // CGRAM stores 15 bits. PPU2 supplies bit 7 on high-byte reads.
         const uint16_t word =
             static_cast<uint16_t>((static_cast<uint16_t>(data & 0x7FU) << 8) | cgram_write_latch_data_);
-        (*cgram_)[cgadd_] = word;
+        (*cgram_)[CgramPortAddress(cycle)] = word;
         cgadd_ = static_cast<uint8_t>(cgadd_ + 1U);
-        cgram_write_latch_high_ = false;
+        cgram_high_ = false;
       }
       break;
 
