@@ -2892,7 +2892,7 @@ TEST_CASE("Mode 5 with only TM enabled alternates backdrop and BG1", "[unit][ppu
   const FrameBufferView view = ppu.BuildFrontView();
 
   REQUIRE(view.width == 512U);
-  REQUIRE(view.pixels[0] == 0U);
+  REQUIRE(view.pixels[0] == 0x03E0U);
   REQUIRE(view.pixels[1] == 0x001FU);
   REQUIRE(view.pixels[2] == 0x03E0U);
   REQUIRE(view.pixels[7] == 0x001FU);

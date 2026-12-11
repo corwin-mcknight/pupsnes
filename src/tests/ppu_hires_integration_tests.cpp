@@ -1,0 +1,61 @@
+#include <catch2/catch_test_macros.hpp>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+#include "pupsnes/core/snes.h"
+#include "pupsnes/hw/sppu/ppu.h"
+#include "pupsnes/tools/trace_runner.h"
+
+namespace {
+
+// Independent scene description. No tilemap, plane, or PPU helpers.
+uint16_t ExpectedSample(unsigned mode, uint32_t x, uint32_t y) {
+  uint32_t u = x + 6U;
+  uint32_t v = y + 3U;
+  if (mode == 6U && u >= 16U) {
+    const auto lookup = u / 16U - 1U;
+    if (lookup % 2U == 0U) u += 32U;
+    if (lookup % 4U >= 2U) v += 7U;
+  }
+  const auto column = u / 16U;
+  const auto height = mode == 6U ? 16U : 8U;
+  if (column % 4U >= 2U) u ^= 15U;
+  if ((v / height) % 2U != 0U) v ^= height - 1U;
+  const auto ink = u % 2U + 2U * ((u / 8U) % 2U) + 4U * (v % 2U) + 8U * ((v % height) / 8U);
+  auto index = ink == 0U ? 0U : 16U * (1U + column % 2U) + ink;
+  if (mode == 5U && (ink == 0U || column % 8U < 4U)) index = 5U + (x / 8U) % 2U;
+  return static_cast<uint16_t>(index % 32U + 256U * (index / 16U) + 4096U * (index % 8U));
+}
+}  // namespace
+
+TEST_CASE("Hires ROMs match the full priority, flip, fine scroll and offset patterns",
+          "[unit][ppu][integration][hires]") {
+  for (unsigned mode : {5U, 6U}) {
+    CAPTURE(mode);
+    const auto name = mode == 5U ? "ppu_mode5.sfc" : "ppu_mode6.sfc";
+    std::ifstream input(std::filesystem::path(PUPSNES_TEST_ROM_DIR) / name, std::ios::binary);
+    REQUIRE(input.good());
+    const std::vector<uint8_t> rom{std::istreambuf_iterator<char>(input), {}};
+    pupsnes::SNES snes;
+    REQUIRE(snes.LoadRom(rom).ok);
+    snes.Reset();
+    const auto error = pupsnes::tools::DriveMachineToMasterTime(snes, 5U * 262U * 1364U);
+    INFO(error.value_or(""));
+    REQUIRE_FALSE(error.has_value());
+    const auto view = snes.GetPpu().BuildFrontView();
+    REQUIRE(view.width == 512U);
+    REQUIRE(view.height == 224U);
+    for (uint32_t y = 0; y < view.height; ++y) {
+      for (uint32_t x = 0; x < view.width; ++x) {
+        const auto sample = view.pixels[y * view.stride + x];
+        if (sample != ExpectedSample(mode, x, y)) {
+          CAPTURE(x, y);
+          REQUIRE(sample == ExpectedSample(mode, x, y));
+        }
+      }
+    }
+  }
+}

@@ -1090,8 +1090,8 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     even = color;
     if (hires) {
       // The DAC applies the preceding main pixel's math controls to TS.
-      // At the left edge the pipeline has no preceding main sample.
-      even = 0;
+      // At the left edge pass through TS without a prior math operation.
+      even = BrightnessScale(screens.sub.bgr, brightness_now);
       if (screen_x != 0U) {
         ResolvedPixel operand = previous_main_;
         operand.layer_id = previous_transparent_ ? 5U : 0U;
@@ -1333,7 +1333,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       bg_tilemap_word_base_[bg] = static_cast<uint16_t>(static_cast<uint16_t>(data & sppu::regs::kBgScBaseMask) << 8);
       bg_tilemap_layout_[bg] = static_cast<uint8_t>(data & sppu::regs::kBgScLayoutMask);
       bg_row_dirty_[bg] = true;
-      if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
+      if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
         bg_row_dirty_[0] = true;
         bg_row_dirty_[1] = true;
       }
@@ -1521,8 +1521,8 @@ void Ppu::WriteBgScroll(uint8_t bg, uint8_t data, bool is_hofs) {
     bg_vofs_[bg] = static_cast<uint16_t>((high | low) & sppu::regs::kBgScrollMask);
     bg_row_dirty_[bg] = true;
   }
-  // BG3 supplies offsets for both rendered BGs in Modes 2/4.
-  if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
+  // BG3 supplies offsets in Modes 2/4/6.
+  if (bg == 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
     bg_row_dirty_[0] = true;
     bg_row_dirty_[1] = true;
   }
@@ -1620,8 +1620,10 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
   if (hires) screen_y += sppu::regs::kVisibleVStartNtsc;
   uint32_t eff_x = screen_x + (hires ? 2U : 1U) * bg_hofs_[bg];
   uint32_t eff_y = screen_y + bg_vofs_[bg];
-  if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
-    const uint32_t offset_x = screen_x + (bg_hofs_[bg] & 7U);
+  if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U || bg_mode_ == 6U)) {
+    // Mode 6 fetches two characters per 8-dot column. BG3 stays in
+    // dots, while its horizontal displacement is in hires samples.
+    const uint32_t offset_x = (hires ? screen_x / 2U : screen_x) + (bg_hofs_[bg] & 7U);
     // The first partially visible 8-pixel column uses ordinary scrolling,
     // even for 16x16 BG tiles. Subsequent columns use BG3's previous column;
     // BG3's fine HOFS and the screen Y do not participate in that lookup.
@@ -1641,7 +1643,10 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
         }
       } else {
         const uint16_t vertical = ReadBgTilemapEntry(2U, lookup_x, bg_vofs_[2] + 8U);
-        if ((horizontal & enable_mask) != 0U) eff_x = offset_x + (horizontal & ~7U);
+        if ((horizontal & enable_mask) != 0U) {
+          const uint32_t fine_x = hires ? (offset_x * 2U + (screen_x & 1U)) : offset_x;
+          eff_x = fine_x + (horizontal & ~7U);
+        }
         if ((vertical & enable_mask) != 0U) eff_y = screen_y + vertical;
       }
     }
