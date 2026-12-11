@@ -101,6 +101,7 @@ void Ppu::Reset() {
   brightness_ = 0;
   inidisp_window_open_ = false;
   inidisp_window_glitch_ = 0;
+  obj_interlace_ = false;
   overscan_ = false;
 
   bg_mode_ = 0;
@@ -1103,6 +1104,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
   switch (offset) {
     case sppu::regs::kInidisp:
     case sppu::regs::kObsel:
+    case sppu::regs::kSetini:
     case sppu::regs::kOamData:
     case sppu::regs::kVmDataL:
     case sppu::regs::kVmDataH: SyncObjPipeline(h_); break;
@@ -1230,6 +1232,7 @@ void Ppu::ReplayWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t 
       break;
 
     case sppu::regs::kSetini:
+      obj_interlace_ = (data & sppu::regs::kSetiniObjInterlaceMask) != 0U;
       overscan_ = (data & sppu::regs::kSetiniOverscanMask) != 0U;
       m7_extbg_ = (data & sppu::regs::kSetiniExtbgMask) != 0U;
       break;
@@ -1792,6 +1795,9 @@ void Ppu::StepObjPipeline(bool suppress_graphics_word) {
     } else {
       obj_next_dot_ = dot == 255U ? kObjFetchStart : dot + 1U;
       if (forced_blank_) return;
+      // The even-dot rejection above is valid in either mode. Sample
+      // SETINI on the range check, before consuming a sprite slot.
+      if (obj_interlace_ && static_cast<uint8_t>(v_ - obj_position_.y) >= obj_position_.height / 2U) return;
       if (obj_selected_count_ == kObjLineCap) {
         obj_range_over_ = true;
         obj_next_dot_ = kObjFetchStart;
@@ -1852,6 +1858,9 @@ void Ppu::PrepareObjTile() {
   const uint32_t tile = ReadOamByte(static_cast<uint16_t>(base + 2U));
   const uint32_t attr = ReadOamByte(static_cast<uint16_t>(base + 3U));
   uint32_t row = static_cast<uint8_t>(v_ - obj_position_.y);
+  // Wrap in OAM coordinates first. Both fields cover the same lines,
+  // but sample alternate source rows even with screen interlace off.
+  if (obj_interlace_) row = row * 2U + static_cast<uint32_t>(field_);
   // Rectangular OBJ flips each square half separately, as on hardware.
   if ((attr & sppu::regs::kObjAttrVflipMask) != 0U) row ^= obj_position_.width - 1U;
   const bool hflip = (attr & sppu::regs::kObjAttrHflipMask) != 0U;
