@@ -166,6 +166,7 @@ void Ppu::Reset() {
   pending_writes_count_ = 0;
   pending_writes_cursor_ = 0;
   partial_dot_cycles_ = 0;
+  partial_sample_.reset();
 
   obj_pixel_lines_ = {};
   obj_fetched_tiles_ = {};
@@ -255,27 +256,11 @@ void Ppu::CatchUpTo(TimeMasterT target) {
       return;
     }
 
-    // Enough time to finish this dot. Drain writes up to the dot's nominal
-    // start cycle so EmitPixel observes the state valid at dot-start.
-    const TimeMasterT dot_start_time = local_time_ - static_cast<TimeMasterDeltaT>(partial_dot_cycles_);
-    DrainPendingWritesUpTo(dot_start_time);
-    if (inidisp_window_open_ && !forced_blank_ &&
-        (inidisp_window_glitch_ & sppu::regs::kInidispForcedBlankMask) != 0U && h_ >= kObjGraphicsStart &&
-        h_ < kObjGraphicsEnd &&
-        GetConsoleModelInfo(snes_->GetConsoleModelLive()).inidisp_early_blank_blocks_obj_fetch) {
-      // The transient gates only the coincident VRAM word. Consume it now,
-      // after writes have replayed and before EmitPixel clears the window.
-      SyncObjPipeline(h_);
-      if (obj_next_dot_ == h_) StepObjPipeline(/*suppress_graphics_word=*/true);
-    }
-    if (h_ == obj_sync_dot_) {
-      SyncObjPipeline(h_ + 1U);
-      obj_sync_dot_ = sppu::regs::kDotsPerLine - 1U;
-    }
-    EmitPixel(h_, v_);
-
-    // Track that this pixel has been drawn in the current frame.
+    const DotColors colors = partial_sample_ ? partial_sample_->colors : SampleDot();
+    partial_sample_.reset();
     const uint32_t idx = FramebufferIndexFor(h_, v_);
+    (*back_buffer_)[idx] = colors.main;
+    (*even_buffer_)[idx] = colors.even;
     if (idx < sppu::regs::kFrameBufferPixels) {
       (*drawn_mask_)[idx >> 3U] |= static_cast<uint8_t>(1U << (idx & 7U));
     }
@@ -418,7 +403,7 @@ uint8_t Ppu::CgramPortAddress(TimeMasterT cycle) const {
   // ares/bsnes CGRAM arbitration spans master clocks [88,1096), a
   // narrower interval than the output raster. See docs/cgram.md.
   if (forced_blank_ || v_ == 0 || v_ >= VblankStartLine() || dot < 22U || dot >= 274U) return cgadd_;
-  return previous ? cgram_previous_address_ : cgram_render_address_;
+  return (previous || partial_sample_) ? cgram_previous_address_ : cgram_render_address_;
 }
 
 MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
@@ -427,7 +412,7 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
   // retaining any partial dot. Its rendering loop drains only through each
   // completed dot's start time, so writes later in that dot can remain
   // queued. Drain through the read timestamp before sampling decoded state.
-  DrainPendingWritesUpTo(current_time);
+  DrainBusWrites(current_time);
 
   const uint16_t reg = static_cast<uint16_t>(offset & 0xFFFFU);
   if (reg < sppu::regs::kBase || reg >= sppu::regs::kEnd) {
@@ -488,8 +473,10 @@ MmioReadResult Ppu::ReadRegister(uint32_t offset, TimeMasterT current_time) {
       // open bus; bit 5 is master/slave (0). See Anomie's register document:
       // https://raw.githubusercontent.com/gilligan/snesdev/master/docs/snes_registers.txt
       const uint8_t version = GetConsoleModelInfo(snes_->GetConsoleModelLive()).ppu1_version;
-      const uint8_t value = static_cast<uint8_t>(version | (obj_range_over_ ? sppu::regs::kStat77RangeOverMask : 0U) |
-                                                 (obj_time_over_ ? sppu::regs::kStat77TimeOverMask : 0U));
+      const bool range = partial_sample_ ? partial_sample_->prior_range_over : obj_range_over_;
+      const bool time = partial_sample_ ? partial_sample_->prior_time_over : obj_time_over_;
+      const uint8_t value = static_cast<uint8_t>(version | (range ? sppu::regs::kStat77RangeOverMask : 0U) |
+                                                 (time ? sppu::regs::kStat77TimeOverMask : 0U));
       return ReadPpuBus(ppu1_read_latch_, value, 0xEFU);
     }
     case sppu::regs::kStat78: {
@@ -585,7 +572,7 @@ bool Ppu::EnqueueWrite(uint16_t offset, uint8_t data, TimeMasterT cycle, uint8_t
       pending_writes_cursor_ = 0;
     } else if (pending_writes_count_ == kPendingWriteLogSize) {
       // Synthetic callers can enqueue a full log within one partial dot.
-      DrainPendingWritesUpTo(cycle);
+      DrainBusWrites(cycle);
     }
   }
   (*pending_writes_)[pending_writes_count_++] = {cycle, offset, data, prior_bus_data};
@@ -1074,7 +1061,43 @@ uint16_t Ppu::ApplyColorMath(uint16_t main_bgr, uint8_t main_layer, bool main_ob
   return PackBgr555(blend(m.r, s.r), blend(m.g, s.g), blend(m.b, s.b));
 }
 
-void Ppu::EmitPixel(uint32_t h, uint32_t v) {
+void Ppu::DrainBusWrites(TimeMasterT cycle) {
+  DrainPendingWritesUpTo(local_time_ - partial_dot_cycles_);
+  if (pending_writes_cursor_ == pending_writes_count_ || (*pending_writes_)[pending_writes_cursor_].cycle > cycle) {
+    return;
+  }
+  // The next write is newer than the current dot's sample point. Resolve
+  // this dot once before changing any live inputs, including batched OBJ
+  // work. Repeated drains in the same dot must reuse the original sample.
+  if (!partial_sample_) {
+    SyncObjPipeline(h_);
+    const bool range = obj_range_over_;
+    const bool time = obj_time_over_;
+    const DotColors colors = SampleDot();
+    SyncObjPipeline(h_ + 1U);
+    partial_sample_ = PartialSample{colors, range, time};
+  }
+  DrainPendingWritesUpTo(cycle);
+}
+
+Ppu::DotColors Ppu::SampleDot() {
+  DrainPendingWritesUpTo(local_time_ - partial_dot_cycles_);
+  if (inidisp_window_open_ && !forced_blank_ && (inidisp_window_glitch_ & sppu::regs::kInidispForcedBlankMask) != 0U &&
+      h_ >= kObjGraphicsStart && h_ < kObjGraphicsEnd &&
+      GetConsoleModelInfo(snes_->GetConsoleModelLive()).inidisp_early_blank_blocks_obj_fetch) {
+    // The transient gates only the coincident VRAM word. Consume it now,
+    // after writes have replayed and before SamplePixel clears the window.
+    SyncObjPipeline(h_);
+    if (obj_next_dot_ == h_) StepObjPipeline(/*suppress_graphics_word=*/true);
+  }
+  if (h_ == obj_sync_dot_) {
+    SyncObjPipeline(h_ + 1U);
+    obj_sync_dot_ = sppu::regs::kDotsPerLine - 1U;
+  }
+  return SamplePixel(h_, v_);
+}
+
+Ppu::DotColors Ppu::SamplePixel(uint32_t h, uint32_t v) {
   const bool in_visible_h = (h >= sppu::regs::kVisibleHStart && h < sppu::regs::kVisibleHEnd);
   const uint32_t v_end =
       (force_overscan_draw_ || overscan_) ? sppu::regs::kVisibleVEnd239 : sppu::regs::kVisibleVEnd224;
@@ -1153,10 +1176,6 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     previous_window_ = (window_mask & sppu::regs::kColorWindowMask) != 0U;
     previous_transparent_ = screens.sub.layer_id == 5U;
   }
-  // Outside the visible window and under forced-blank, the PPU drives black.
-  const auto index = FramebufferIndexFor(h, v);
-  (*back_buffer_)[index] = color;
-  (*even_buffer_)[index] = even;
   if (blank_now) {
     previous_main_ = {};
     previous_window_ = false;
@@ -1165,6 +1184,7 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
 
   // The early-read window lasts one dot; every later pixel uses the register.
   inidisp_window_open_ = false;
+  return {color, even};
 }
 
 void Ppu::OnEndOfFrame() {

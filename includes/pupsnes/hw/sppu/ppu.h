@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "pupsnes/core/device.h"
 #include "pupsnes/core/emu_event.h"
@@ -317,13 +318,19 @@ class Ppu : public Device {
 
   // Dot-loop helpers.
   void AdvanceHv();
-  void EmitPixel(uint32_t h, uint32_t v);
+  void DrainBusWrites(TimeMasterT cycle);
+  struct DotColors {
+    uint16_t main;
+    uint16_t even;
+  };
+  [[nodiscard]] DotColors SampleDot();
+  [[nodiscard]] DotColors SamplePixel(uint32_t h, uint32_t v);
   // End-of-frame: swap the double buffers, fire the frontend callback with a
   // view over the (now-front) completed frame, and toggle `field_` for the
   // next frame's short-line selection.
   void OnEndOfFrame();
 
-  // Linear framebuffer index for dot (h, v). Matches EmitPixel's own indexing.
+  // Linear framebuffer index for dot (h, v). Used for both the pixel and its drawn bit.
   [[nodiscard]] static constexpr uint32_t FramebufferIndexFor(uint32_t h, uint32_t v) {
     return v * sppu::regs::kFrameBufferWidth + h;
   }
@@ -618,6 +625,14 @@ class Ppu : public Device {
   // Range: [0, DotCost(h_, v_, field_)). Lets one dot span multiple calls
   // when target lands mid-dot — no overshoot permitted.
   TimeMasterDeltaT partial_dot_cycles_ = 0;
+  // A forced drain may need to sample before completion. Keep the pixel
+  // private and report only previously completed OBJ operations to STAT77.
+  struct PartialSample {
+    DotColors colors;
+    bool prior_range_over;
+    bool prior_time_over;
+  };
+  std::optional<PartialSample> partial_sample_;
 
   // OBJ works one line ahead. Keep palette indices/priority, not RGB, so
   // live CGRAM, windows, TM/TS, brightness, and color math still apply per dot.
