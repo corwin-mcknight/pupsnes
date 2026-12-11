@@ -381,6 +381,7 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_blue_cgram/ppu_blue_cgram.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mode7/ppu_mode7.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mosaic/ppu_mosaic.s
+    ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_oam_rotation/ppu_oam_rotation.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/ppu_mode3/ppu_mode3.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/apu_upload/apu_upload.s
     ${CMAKE_CURRENT_SOURCE_DIR}/testroms/apu_transfers/apu_transfers.s
