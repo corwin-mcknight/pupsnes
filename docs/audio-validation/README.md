@@ -57,6 +57,54 @@ For this exploratory comparison, advance to the next SPC instruction boundary at
 
 With matched startup, 15 seconds of standalone playback matched exactly for F-Zero, Chrono Trigger and A Link to the Past (8 s), Super Mario World and Super Metroid (11 s), Earthbound and Final Fantasy III USA (16 s). Snapshots from Secret of Mana (8 s), Mega Man X, Contra III and Super Castlevania IV (11 s) yielded silence in both players and were excluded from the positive comparisons. Portable snapshots lose active voice state, instruction timing and subsequent main CPU commands. These probes are separate from the repeatable WAV checks above and do not establish equivalence to uninterrupted ROM playback.
 
-No playback failure survived the controlled comparisons. No production change or defect-specific synthetic test was warranted. Gameplay-triggered effects, longer sequences, other backends and physical console fidelity remain unverified.
+No playback failure survived those controlled comparisons. The next check preserves the voice history and CPU commands that standalone snapshots omit.
 
-[#34](https://github.com/corwin-mcknight/pupsnes/issues/34) tracks a repeatable input sequence and a no-input control for measuring gameplay effects over music during continuous ROM playback.
+## Continuous gameplay audio
+
+For [#34](https://github.com/corwin-mcknight/pupsnes/issues/34), **Super Mario World** produced a repeatable jump effect over ongoing music in both PupSNES and Snes9x. The effect began **31.078 ms later relative to the input marker** in PupSNES. [#44](https://github.com/corwin-mcknight/pupsnes/issues/44) tracks attribution. These are emulator observations on macOS arm64. No physical console recording was available.
+
+### Reproduce locally
+
+Use the exact Super Mario World file in [cases.csv](cases.csv), SHA-256 `d70c9c7716ad12c674fc7dd744736aa48d4d7b4237f58066be620fda26024872`. The [checker](gameplay.py) verifies the hash, makes a fresh temporary copy without SRAM for every process and removes each copy and raw capture. Run from the repository root on a little-endian host with Python 3. The [probe](gameplay.cpp) uses the same libraries as the WAV tool.
+
+```sh
+cmake --preset ci
+cmake --build --preset ci --target pupsnes_audio_cli -j2
+src=docs/audio-validation/gameplay.cpp
+c++ -O2 -std=c++23 -Iincludes "$src" -Lbuild/ci -lpupsnes_trace_runner \
+  -lpupsnes_debugger_core -lpupsnes -lpupsnes_spc_dsp -o build/gameplay
+python3 docs/audio-validation/gameplay.py build/gameplay /path/to/roms
+```
+
+For the independent full-system comparison, use a separate [libretro/snes9x checkout](https://github.com/libretro/snes9x/tree/f79edacc82d318420d463403b02bd7f4c2582566) at `f79edacc82d318420d463403b02bd7f4c2582566`. These commands target macOS. The second build of the probe links only the reference core.
+
+```sh
+r=/absolute/path/to/snes9x/libretro
+make -C "$r" -j2
+c++ -O2 -std=c++23 -DUSE_SNES9X -I"$r" docs/audio-validation/gameplay.cpp \
+  "$r/snes9x_libretro.dylib" -o build/gameplay-reference
+DYLD_LIBRARY_PATH="$r" python3 docs/audio-validation/gameplay.py build/gameplay /path/to/roms \
+  --reference build/gameplay-reference
+```
+
+### Input and measurement
+
+Capture all 2,160 ticks from cold boot twice per case, without seeking, restoring state or resampling. Tick zero begins before the first advance. PupSNES uses absolute targets spaced by 357,368 master clocks (the trace runner's nominal frame), with Third-party Gaussian at 32,000 Hz. Snes9x uses one `retro_run` per tick, default Gaussian and 32,040 Hz. The marker counts stereo frames already delivered before tick 2,100. This convention includes any core output batching.
+
+**Boot** leaves both controllers untouched. **Idle** holds P1 Start for six ticks each at 180, 240, 300, 360, 420 and 480, then B for six ticks each at 1,380 and 1,800 to dismiss the intro and enter the starting house. **Jump** adds B on ticks 2,100–2,111 inclusive. All other inputs stay released. Comparing jump with idle isolates the added B press. Boot instead exercises the title demo and checks the existing 12-second PupSNES baseline.
+
+For both gameplay runs the probe checks level mode (WRAM `$0100 = $14`) and Mario's Y low byte (`$96`) from the tick preceding the marker. Idle stayed at `$60`. Jump moved upward and returned to `$60` by tick 2,130. The checker requires identical pre-event gameplay PCM and active backing audio immediately before and during the event. It compares the first half-second from the marker, counting a stereo frame once if either channel differs. Delta peak is the largest absolute sample difference across either channel, including changes to the music mix.
+
+| Observation | PupSNES `3bb2f141` | Snes9x `f79edacc` |
+| --- | ---: | ---: |
+| Total stereo frames per run | 1,150,112 | 1,151,468 |
+| First upward step, end of tick | 2,102 | 2,101 |
+| Marker, zero-based PCM frame | 1,118,164 | 1,119,481 |
+| First difference, zero-based PCM frame | 1,120,368 | 1,120,692 |
+| Offset from marker | 68.875 ms | 37.797 ms |
+| Changed stereo frames | 13,791 / 16,000 | 14,366 / 16,020 |
+| Idle peak / delta peak | 2,705 / 9,116 | 2,565 / 9,888 |
+
+All three runs repeated byte-for-byte within each core. The checker prints full PCM SHA-256 values. PupSNES jump yielded `e2b32a3c9bc57c28dbb6b7e80988927abe2d89a0f906faab50d0936c41d444e1` and idle yielded `759bec075576853ad49052334d08252864cc96b3b25f46cd1cd1a0a7893ae101`.
+
+Input polling phase, game and sound driver timing, different oscillator models and reference buffering can affect these offsets. The first movement already differs by a tick. The two DSP implementations also share ancestry. This check establishes repeatability and a measurable response to the jump. It cannot establish hardware latency, isolate a synthesis fault or evaluate host playback. No production change was justified.
