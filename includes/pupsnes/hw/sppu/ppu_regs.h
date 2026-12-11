@@ -237,6 +237,7 @@ inline constexpr uint16_t kCgData = 0x2122;
 
 // $2133 SETINI — Screen mode select.
 inline constexpr uint16_t kSetini = 0x2133;
+inline constexpr uint8_t kSetiniObjInterlaceMask = 0x02;
 inline constexpr uint8_t kSetiniOverscanMask = 0x04;  // bit 2 (0=224 lines, 1=239)
 inline constexpr uint8_t kSetiniExtbgMask = 0x40;
 

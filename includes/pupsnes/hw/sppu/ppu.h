@@ -326,12 +326,13 @@ class Ppu : public Device {
   // on the port matching VMAIN bit 7.
   [[nodiscard]] uint16_t TranslateVramAddress(uint16_t raw) const;
   [[nodiscard]] uint16_t VmainIncrementStep() const;
-  void PrefetchVram();
+  [[nodiscard]] bool CpuCanAccessVram(TimeMasterT cycle) const;
+  void PrefetchVram(TimeMasterT cycle);
   void MaybeIncrementVmaddOnPort(bool is_high_port);
   // RDVRAML/H side: same gate as MaybeIncrementVmaddOnPort, but the read port
   // first refreshes the prefetch latch with the word at the *current* vmadd_,
   // then advances vmadd_.
-  void MaybeAdvanceVramReadOnPort(bool is_high_port);
+  void MaybeAdvanceVramReadOnPort(bool is_high_port, TimeMasterT cycle);
 
   // Decoded BGxHOFS / BGxVOFS write through the shared "BG_old" latch.
   void WriteBgScroll(uint8_t bg, uint8_t data, bool is_hofs);
@@ -346,6 +347,8 @@ class Ppu : public Device {
 
   // OAM helpers. Handles the byte-address wrap for the 32-byte high table
   // mirroring above $220; writes and reads all go through these.
+  [[nodiscard]] uint8_t FirstObjIndex() const;
+  [[nodiscard]] uint16_t OamPortAddress() const;
   void WriteOamByte(uint16_t byte_addr, uint8_t data);
   [[nodiscard]] uint8_t ReadOamByte(uint16_t byte_addr) const;
 
@@ -526,6 +529,7 @@ class Ppu : public Device {
   uint16_t obj_region1_word_ = 0;
 
   // Decoded SETINI ($2133).
+  bool obj_interlace_ = false;
   bool overscan_ = false;
   // Emulator-only override forcing the view to report 239 rows even when the
   // ROM left SETINI.bit2 clear. Useful for inspecting the overscan region in
@@ -616,6 +620,7 @@ class Ppu : public Device {
   uint32_t obj_next_dot_ = 0;  // next internal sprite operation
   uint32_t obj_sync_dot_ = 0;  // begin/end-of-line fence in the main dot loop
   uint8_t obj_first_ = 0;
+  uint8_t obj_last_fetch_ = 0;  // OAM bus retains the last fetched index across empty lines.
   uint8_t obj_selected_count_ = 0;
   uint8_t obj_fetch_remaining_ = 0;
   uint8_t obj_fetch_column_ = 0;
