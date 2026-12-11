@@ -353,6 +353,8 @@ class Ppu : public Device {
 
   // OAM helpers. Handles the byte-address wrap for the 32-byte high table
   // mirroring above $220; writes and reads all go through these.
+  [[nodiscard]] uint8_t FirstObjIndex() const;
+  [[nodiscard]] uint16_t OamPortAddress() const;
   void WriteOamByte(uint16_t byte_addr, uint8_t data);
   [[nodiscard]] uint8_t ReadOamByte(uint16_t byte_addr) const;
 
@@ -624,6 +626,7 @@ class Ppu : public Device {
   uint32_t obj_next_dot_ = 0;  // next internal sprite operation
   uint32_t obj_sync_dot_ = 0;  // begin/end-of-line fence in the main dot loop
   uint8_t obj_first_ = 0;
+  uint8_t obj_last_fetch_ = 0;  // OAM bus retains the last fetched index across empty lines.
   uint8_t obj_selected_count_ = 0;
   uint8_t obj_fetch_remaining_ = 0;
   uint8_t obj_fetch_column_ = 0;
