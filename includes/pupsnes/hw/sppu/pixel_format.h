@@ -11,9 +11,11 @@
 
 namespace pupsnes::sppu {
 
-// Maximum logical PPU framebuffer (256 wide × 239 with overscan). The unused
-// tail when overscan is off costs nothing.
-inline constexpr std::size_t kMaxLogicalPixels = 256U * 239U;
+inline constexpr std::size_t kMaxLogicalPixels = 512U * 478U;
+
+// High resolution doubles sample density within the same display area.
+constexpr uint32_t DisplayLines(uint32_t height) { return height > 239U ? height / 2U : height; }
+constexpr float DisplayAspect(uint32_t height) { return 256.0F / static_cast<float>(DisplayLines(height)); }
 
 // 5-to-8 bit expansion: replicate the high bits into the low bits so the 5-bit
 // value 31 maps to 255, not 248. The low 5 bits of `v5` are used; higher bits

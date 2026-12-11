@@ -7,6 +7,7 @@
 
 #include "pupsnes/core/device.h"
 #include "pupsnes/core/emu_event.h"
+#include "pupsnes/hw/sppu/pixel_format.h"
 #include "pupsnes/hw/sppu/ppu_regs.h"
 
 namespace pupsnes {
@@ -14,9 +15,9 @@ namespace pupsnes {
 class SystemBus;
 
 // View over one of the PPU's two framebuffers, handed to the frontend via the
-// SNES::FireFrameReady callback. Pixel stride is the full H-grid width; the
+// SNES::FireFrameReady callback. Stride can include blanking or padding; the
 // consumer typically only reads the first `width` pixels per row (the current
-// logical mode width, e.g. 256 for Mode 0-6 / 512 for mode 5/6). `height`
+// logical mode width, e.g. 512 for Modes 5/6, otherwise 256). `height`
 // reflects the current overscan/interlace state.
 struct FrameBufferView {
   const uint16_t* pixels;  // BGR555
@@ -116,8 +117,10 @@ class Ppu : public Device {
   [[nodiscard]] const uint16_t* GetFrontBuffer() const { return front_buffer_->data(); }
   [[nodiscard]] const uint16_t* GetBackBuffer() const { return back_buffer_->data(); }
 
-  // Construct a view over the current front buffer using the dynamic logical
-  // dimensions (256 × 224/239 today; wider when interlace/hires land later).
+  // The raw grids hold main pixels. The debugger also needs even samples.
+  [[nodiscard]] const uint16_t* GetEvenBuffer() const { return even_buffer_->data(); }
+  [[nodiscard]] bool IsHires() const { return bg_mode_ == 5U || bg_mode_ == 6U; }
+  // Completed display image, including mixed-resolution lines.
   [[nodiscard]] FrameBufferView BuildFrontView() const;
 
   // Drawn-mask accessor — one bit per framebuffer pixel, set when CatchUpTo
@@ -641,6 +644,15 @@ class Ppu : public Device {
 
   std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> front_buffer_;
   std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> back_buffer_;
+  using Display = std::array<uint16_t, sppu::kMaxLogicalPixels>;
+  std::unique_ptr<Display> display_ = std::make_unique<Display>();
+  std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> even_buffer_ =
+      std::make_unique<std::array<uint16_t, sppu::regs::kFrameBufferPixels>>();
+  bool front_hires_ = false;
+  bool back_hires_ = false;
+  ResolvedPixel previous_main_{};
+  bool previous_window_ = false;
+  bool previous_transparent_ = false;
   // One bit per pixel; set by CatchUpTo when the dot is emitted. Cleared on
   // frame wrap. Lets the PPU panel overlay distinguish "drawn this frame" from
   // "stale from the previous frame."

@@ -207,6 +207,7 @@ void Ppu::Reset() {
   vram_->fill(0);
   oam_->fill(0);
   cgram_->fill(0);
+  front_hires_ = back_hires_ = false;
   front_buffer_->fill(0);
   back_buffer_->fill(0);
   drawn_mask_->fill(0);
@@ -532,6 +533,7 @@ void Ppu::WriteRegister(uint32_t offset, uint8_t data, TimeMasterT current_time)
 
 FrameBufferView Ppu::BuildFrontView() const {
   const uint32_t logical_height = (force_overscan_draw_ || overscan_) ? 239U : 224U;
+  if (front_hires_) return {display_->data(), 512U, logical_height, 512U};
   // Point at the first visible pixel (H=22, V=1) of the grid so consumers can
   // treat the view as a logical 256×(224|239) image. The full 341×313 grid
   // stays accessible via GetFrontBuffer() for overlays that need H/V-blank
@@ -756,6 +758,12 @@ constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode4 = {{
     {0U, 0U},
 }};
 
+constexpr std::array<BgFormat, sppu::regs::kBgCount> kFormatsMode5 = {{{4U, 0U}, {2U, 0U}, {}, {}}};
+constexpr std::array<Slot, 6> kOrderMode6 = {{
+    {true, 0U, 3U}, {false, 0U, 1U}, {true, 0U, 2U}, {true, 0U, 1U}, {false, 0U, 0U}, {true, 0U, 0U},
+}};
+constexpr PriorityPlan kPlanMode5 = BuildPriorityPlan(kOrderMode234, kFormatsMode5);
+constexpr PriorityPlan kPlanMode6 = BuildPriorityPlan(kOrderMode6, kFormatsMode5);
 constexpr PriorityPlan kPlanMode0 = BuildPriorityPlan(kOrderMode0, kFormatsMode0);
 constexpr PriorityPlan kPlanMode1Normal = BuildPriorityPlan(kOrderMode1Normal, kFormatsMode1);
 constexpr PriorityPlan kPlanMode1Bg3High = BuildPriorityPlan(kOrderMode1Bg3High, kFormatsMode1);
@@ -868,6 +876,10 @@ Ppu::ResolvedScreens Ppu::ResolveScreenPixels(uint32_t screen_x, uint32_t screen
     plan = &kPlanMode3;
   } else if (bg_mode_ == 4U) {
     plan = &kPlanMode4;
+  } else if (bg_mode_ == 5U) {
+    plan = &kPlanMode5;
+  } else if (bg_mode_ == 6U) {
+    plan = &kPlanMode6;
   } else if (bg_mode_ == 7U) {
     return ResolveMode7Screens(screen_x, screen_y, obj_px, main_mask, sub_mask);
   } else {
@@ -1040,6 +1052,9 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
                                      : brightness_;
 
   uint16_t color = 0;
+  uint16_t even = 0;
+  const bool hires = IsHires();
+  if (in_visible_h && in_visible_v && hires) back_hires_ = true;
   if (in_visible_h && in_visible_v && !blank_now) {
     const uint32_t screen_x = h - sppu::regs::kVisibleHStart;
     const uint32_t screen_y = v - sppu::regs::kVisibleVStartNtsc;
@@ -1051,7 +1066,7 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
     const uint8_t main_mask =
         main_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & main_window_layers_));
     const uint8_t sub_mask =
-        (cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U
+        hires || ((cgwsel_ & sppu::regs::kCgwselSubScreenEnableMask) != 0U && (cgadsub_ & 0x3FU) != 0U)
             ? sub_screen_layers_ & static_cast<uint8_t>(~(static_cast<uint32_t>(window_mask) & sub_window_layers_))
             : 0U;
 
@@ -1063,13 +1078,40 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
       obj_px = {static_cast<uint8_t>(pixel), pixel == 0U, static_cast<uint8_t>(pixel >> 8U)};
     }
 
-    const ResolvedScreens screens = ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
+    // OBJ and windows advance once per dot. Hires BGs supply two distinct
+    // samples, TS first and TM second, regardless of the color math enable.
+    const ResolvedScreens screens = hires
+        ? ResolvedScreens{ResolveScreenPixels(2U * screen_x + 1U, screen_y, obj_px, main_mask, 0U).main,
+                          ResolveScreenPixels(2U * screen_x, screen_y, obj_px, 0U, sub_mask).sub}
+        : ResolveScreenPixels(screen_x, screen_y, obj_px, main_mask, sub_mask);
     const uint16_t composed = ApplyColorMath(screens.main.bgr, screens.main.layer_id, screens.main.obj_palette_high,
                                              screens.sub, (window_mask & sppu::regs::kColorWindowMask) != 0U);
     color = BrightnessScale(composed, brightness_now);
+    even = color;
+    if (hires) {
+      // The DAC applies the preceding main pixel's math controls to TS.
+      // At the left edge the pipeline has no preceding main sample.
+      even = 0;
+      if (screen_x != 0U) {
+        ResolvedPixel operand = previous_main_;
+        operand.layer_id = previous_transparent_ ? 5U : 0U;
+        even = BrightnessScale(ApplyColorMath(screens.sub.bgr, previous_main_.layer_id,
+                                             previous_main_.obj_palette_high, operand, previous_window_), brightness_now);
+      }
+    }
+    previous_main_ = screens.main;
+    previous_window_ = (window_mask & sppu::regs::kColorWindowMask) != 0U;
+    previous_transparent_ = screens.sub.layer_id == 5U;
   }
   // Outside the visible window and under forced-blank, the PPU drives black.
-  (*back_buffer_)[static_cast<std::size_t>(v) * sppu::regs::kFrameBufferWidth + h] = color;
+  const auto index = FramebufferIndexFor(h, v);
+  (*back_buffer_)[index] = color;
+  (*even_buffer_)[index] = even;
+  if (blank_now) {
+    previous_main_ = {};
+    previous_window_ = false;
+    previous_transparent_ = true;
+  }
 
   // The early-read window lasts one dot; every later pixel uses the register.
   inidisp_window_open_ = false;
@@ -1077,6 +1119,18 @@ void Ppu::EmitPixel(uint32_t h, uint32_t v) {
 
 void Ppu::OnEndOfFrame() {
   std::swap(front_buffer_, back_buffer_);
+  front_hires_ = back_hires_;
+  back_hires_ = false;
+  if (front_hires_) {
+    for (uint32_t y = 0; y < 239U; ++y) {
+      const auto src = FramebufferIndexFor(sppu::regs::kVisibleHStart, y + sppu::regs::kVisibleVStartNtsc);
+      auto* dst = display_->data() + y * 512U;
+      for (uint32_t x = 0; x < 256U; ++x) {
+        dst[2U * x] = (*even_buffer_)[src + x];
+        dst[2U * x + 1U] = (*front_buffer_)[src + x];
+      }
+    }
+  }
   snes_->FireFrameReady(BuildFrontView());
 }
 
@@ -1520,7 +1574,7 @@ uint32_t Ppu::MosaicSourceY(uint8_t bg, uint32_t screen_y) const {
 
 uint16_t Ppu::ReadBgTilemapEntry(uint8_t bg, uint32_t x, uint32_t y) const {
   const uint32_t tile_size = bg_tile_16x16_[bg] ? 16U : 8U;
-  const uint32_t tile_x = x / tile_size;
+  const uint32_t tile_x = x / (IsHires() ? (bg == 2U ? 8U : 16U) : tile_size);
   const uint32_t tile_y = y / tile_size;
 
   // BGxSC layout:
@@ -1555,9 +1609,16 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
   if (bg >= sppu::regs::kBgCount) {
     return {0U, 0U, 0U, true, false};
   }
-  screen_x = MosaicSourceX(bg, screen_x);
+  const bool hires = IsHires();
+  if (hires && (mosaic_enabled_ & (1U << bg)) != 0U) {
+    screen_x = 2U * MosaicSourceX(bg, screen_x / 2U);
+  } else if (!hires) {
+    screen_x = MosaicSourceX(bg, screen_x);
+  }
   screen_y = MosaicSourceY(bg, screen_y);
-  uint32_t eff_x = screen_x + bg_hofs_[bg];
+  // Hires fetches use the hardware V counter (first visible line is 1).
+  if (hires) screen_y += sppu::regs::kVisibleVStartNtsc;
+  uint32_t eff_x = screen_x + (hires ? 2U : 1U) * bg_hofs_[bg];
   uint32_t eff_y = screen_y + bg_vofs_[bg];
   if (bg < 2U && (bg_mode_ == 2U || bg_mode_ == 4U)) {
     const uint32_t offset_x = screen_x + (bg_hofs_[bg] & 7U);
@@ -1592,8 +1653,8 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
 
   BgRowCache& cache = bg_row_cache_[bg];
   if (cache.key != cache_key || bg_row_dirty_[bg]) {
-    const uint32_t tile_w = bg_tile_16x16_[bg] ? 16U : 8U;
-    const uint32_t tile_h = tile_w;  // SNES BG tiles are square.
+    const uint32_t tile_h = bg_tile_16x16_[bg] ? 16U : 8U;
+    const uint32_t tile_w = hires ? 16U : tile_h;
     // Cache miss: decode the tilemap entry and the selected 8-pixel row.
     const uint16_t entry = ReadBgTilemapEntry(bg, eff_x, eff_y);
 
@@ -1615,6 +1676,7 @@ Ppu::BgPixel Ppu::FetchBgPixel(uint8_t bg, uint8_t bpp, uint32_t screen_x, uint3
       const uint32_t sub_x = hflip ? (1U - sub_x_logical) : sub_x_logical;
       const uint32_t sub_y = pixel_in_y >> 3U;
       char_index = static_cast<uint16_t>(char_index + sub_x + (sub_y << 4U));
+      if (hires) char_index &= sppu::regs::kBgMapEntryCharMask;
       pixel_in_y &= 7U;
     }
 

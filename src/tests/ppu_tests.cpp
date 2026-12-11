@@ -2862,8 +2862,7 @@ TEST_CASE("Mode 0 priority: BG1 prio-0 wins over BG2 prio-0", "[unit][ppu]") {
   REQUIRE(view.pixels[0U * view.stride + 0U] == 0x001FU);  // BG1 red wins
 }
 
-TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
-  // Modes 5/6 do not yet have renderers, regardless of the BG configuration.
+TEST_CASE("Mode 5 with only TM enabled alternates backdrop and BG1", "[unit][ppu][hires]") {
   SNES snes;
   Ppu& ppu = snes.GetPpu();
   ppu.Reset();
@@ -2879,7 +2878,7 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   WriteTile4bpp(snes, 0x1000U, 0, solid_red, now);
   WriteVramWord(snes, 0x0000U, 0x0000U, now);
 
-  // BGMODE = 5 (hires mode, not yet implemented).
+  // BGMODE = 5, 16x8 tiles.
   BusWrite(snes, sppu::regs::kBgmode, 0x05U, now++);
   BusWrite(snes, sppu::regs::kBg1Sc, 0x00U, now++);
   BusWrite(snes, sppu::regs::kBg12Nba, 0x01U, now++);
@@ -2892,8 +2891,12 @@ TEST_CASE("Unimplemented BG modes still emit backdrop only", "[unit][ppu]") {
   ppu.CatchUpTo(kFrameEndNtsc);
   const FrameBufferView view = ppu.BuildFrontView();
 
-  REQUIRE(view.pixels[0U * view.stride + 0U] == 0x03E0U);
-  REQUIRE(view.pixels[100U * view.stride + 100U] == 0x03E0U);
+  REQUIRE(view.width == 512U);
+  REQUIRE(view.pixels[0] == 0U);
+  REQUIRE(view.pixels[1] == 0x001FU);
+  REQUIRE(view.pixels[2] == 0x03E0U);
+  REQUIRE(view.pixels[7] == 0x001FU);
+  REQUIRE(view.pixels[9] == 0x03E0U);
 }
 
 // ---------------------------------------------------------------------------
