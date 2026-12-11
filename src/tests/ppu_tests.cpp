@@ -4864,7 +4864,134 @@ TimeMasterT ObjDotTime(uint32_t line, uint32_t dot) {
   return line * 1364U + dot * 4U + (dot > 323U ? 2U : 0U) + (dot > 327U ? 2U : 0U);
 }
 
+// The first two pixels identify the source tile row and its local Y, so
+// adjacent fields, tile crossings and the two halves of tall OBJ are distinct.
+void WriteObjRowMarkers(ObjLimitFixture& f) {
+  for (uint8_t tile = 0; tile < 8U; ++tile) {
+    uint8_t pixels[64]{};
+    for (uint8_t y = 0; y < 8U; ++y) {
+      pixels[y * 8U] = static_cast<uint8_t>(tile + 1U);
+      pixels[y * 8U + 1U] = static_cast<uint8_t>(y + 1U);
+    }
+    WriteTile4bpp(f.snes, 0U, static_cast<uint16_t>(tile * 16U), pixels, f.now);
+  }
+}
+
+void CheckObjRow(const ObjLimitFixture& f, uint32_t x, uint32_t y, uint32_t source) {
+  CAPTURE(x, y, source);
+  REQUIRE(f.Pixel(x, y) == source / 8U + 1U);
+  REQUIRE(f.Pixel(x + 1U, y) == source % 8U + 1U);
+}
+
 }  // namespace
+
+TEST_CASE("OBJ fields alternate source rows within each flipped square", "[unit][ppu][obj-interlace]") {
+  struct Size {
+    uint32_t width;
+    uint32_t height;
+  };
+  constexpr Size sizes[8][2] = {
+      {{8, 8}, {16, 16}},   {{8, 8}, {32, 32}},   {{8, 8}, {64, 64}},   {{16, 16}, {32, 32}},
+      {{16, 16}, {64, 64}}, {{32, 32}, {64, 64}}, {{16, 32}, {32, 64}}, {{16, 32}, {32, 32}},
+  };
+  for (uint8_t mode = 0; mode < 8U; ++mode) {
+    ObjLimitFixture f;
+    WriteObjRowMarkers(f);
+    for (uint8_t i = 0; i < 4U; ++i) {
+      f.Sprite(i, static_cast<int16_t>(64 * i), i >= 2U, 0, (i & 1U) ? 0x80U : 0U);
+    }
+    f.Write(sppu::regs::kSetini, 2U);
+    f.Start(mode);
+    for (uint32_t field = 0; field < 2U; ++field) {
+      CAPTURE(mode, field);
+      f.snes.GetPpu().CatchUpTo((field + 1U) * kFrameEndNtsc);
+      for (uint32_t i = 0; i < 4U; ++i) {
+        const auto [width, height] = sizes[mode][i / 2U];
+        for (uint32_t row = field; row < height; row += 2U) {
+          const auto square = row / width * width;
+          const auto flipped = square + width - 1U - row % width;
+          CheckObjRow(f, 64U * i, f.kY + row / 2U, (i & 1U) ? flipped : row);
+        }
+        REQUIRE(f.Pixel(64U * i, f.kY + height / 2U) == 0U);
+      }
+    }
+  }
+}
+
+TEST_CASE("OBJ wrap uses eight-bit Y before field expansion independently of screen mode",
+          "[unit][ppu][obj-interlace]") {
+  for (uint8_t mode = 0; mode < 4U; ++mode) {
+    ObjLimitFixture f;
+    WriteObjRowMarkers(f);
+    f.Sprite(0, 0, false, 0, 0, 254);
+    f.Sprite(1, 8, false, 0, 0x80, 254);
+    f.Write(sppu::regs::kSetini, mode);
+    f.Start();
+    // Setup finishes after the initial line zero. Observe the next two fields.
+    for (uint32_t frame : {2U, 3U}) {
+      CAPTURE(mode, frame);
+      f.snes.GetPpu().CatchUpTo(frame * kFrameEndNtsc);
+      const bool interlace = (mode & 2U) != 0U;
+      const auto first = interlace ? (frame == 2U ? 5U : 4U) : 2U;
+      CheckObjRow(f, 0, 0, first);
+      CheckObjRow(f, 8, 0, 7U - first);
+      REQUIRE(f.Pixel(0, interlace ? 2U : 6U) == 0U);
+    }
+  }
+}
+
+TEST_CASE("OBJ interlace samples range before limits and row at tile address setup", "[unit][ppu][obj-interlace]") {
+  SECTION("the range check samples SETINI after position") {
+    for (uint32_t dot : {1U, 2U}) {
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      for (uint8_t i = 0; i < 33U; ++i) f.Sprite(i, 0, true, 0, 0, 32);
+      f.Start(0, 0, false, true);
+      f.now = ObjDotTime(39, 340);
+      f.Write(sppu::regs::kInidisp, 0x0FU);
+      f.now = ObjDotTime(40, dot);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.now = ObjDotTime(40, 256);
+      f.Write(sppu::regs::kSetini, 0U);  // Fetch normally after selection.
+      REQUIRE(f.Flags(ObjDotTime(41, 0)) == 0U);
+      f.Render();
+      REQUIRE(f.Pixel(0) == (dot == 1U ? 0U : 2U));
+    }
+  }
+  SECTION("switching after address setup leaves the sampled row intact") {
+    for (uint32_t dot : {271U, 272U}) {
+      ObjLimitFixture f;
+      WriteObjRowMarkers(f);
+      f.Sprite(0, 0);
+      f.Start();
+      f.now = ObjDotTime(42, dot);
+      f.Write(sppu::regs::kSetini, 2U);
+      f.Render();
+      CheckObjRow(f, 0, 42, dot == 271U ? 4U : 2U);
+      CheckObjRow(f, 0, 43, 6U);
+      REQUIRE(f.Pixel(0, 44) == 0U);
+    }
+  }
+}
+
+TEST_CASE("OBJ interlace keeps both overflow limits and reverse fetch order", "[unit][ppu][obj-interlace]") {
+  ObjLimitFixture f;
+  for (uint8_t i = 0; i < 33U; ++i) f.Sprite(i, 0, true);
+  f.Sprite(14, 32, true);  // Would need tile 35.
+  f.Sprite(15, 64, true);  // Last two slots after fetching sprites 31..16.
+  f.Sprite(32, 96, true);  // Outside the 32 selected indices.
+  f.Write(sppu::regs::kSetini, 2U);
+  f.Start();
+  for (uint32_t field = 0; field < 2U; ++field) {
+    CAPTURE(field);
+    REQUIRE(f.Flags(field * 262U * 1364U + f.kAfterLine) == 0xC0U);
+    f.snes.GetPpu().CatchUpTo((field + 1U) * kFrameEndNtsc);
+    REQUIRE(f.Pixel(32) == 0U);
+    REQUIRE(f.Pixel(64) == 1U);
+    REQUIRE(f.Pixel(72) == 2U);
+    REQUIRE(f.Pixel(96) == 0U);
+  }
+}
 
 TEST_CASE("OBJ range-over asserts during the preceding line's 33rd selection", "[unit][ppu][obj-timing]") {
   ObjLimitFixture f;

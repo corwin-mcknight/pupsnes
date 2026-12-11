@@ -525,6 +525,7 @@ class Ppu : public Device {
   uint16_t obj_region1_word_ = 0;
 
   // Decoded SETINI ($2133).
+  bool obj_interlace_ = false;
   bool overscan_ = false;
   // Emulator-only override forcing the view to report 239 rows even when the
   // ROM left SETINI.bit2 clear. Useful for inspecting the overscan region in
