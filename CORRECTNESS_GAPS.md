@@ -2,11 +2,11 @@
 
 ## PPU memory access and sampling phases
 
-**The PPU lacks hardware-specific access and fetch phases.** VRAM writes currently update memory regardless of whether rendering is active. OAM and CGRAM accesses likewise use simplified port behavior. The renderer consumes state through dot-based replay without separately modeling the hardware's memory fetch and register-latching phases.
+**The PPU lacks hardware-specific access and fetch phases.** The [VRAM port model](docs/vram-ports.md) permits transfers during forced blank and VBlank. Exact [transfer edges (#30)](https://github.com/corwin-mcknight/pupsnes/issues/30) and [invalid refill data (#31)](https://github.com/corwin-mcknight/pupsnes/issues/31) still need hardware validation. OAM and CGRAM accesses use simplified port behavior. The renderer consumes state through dot-based replay without separately modeling the hardware's memory fetch and register-latching phases.
 
 Correct implementation must account for when memory is available, which address or latch an access affects, and when each value is consumed by rendering. Placing a write at the correct dot does not by itself establish those behaviors. Investigate each port and register family against hardware evidence, including active display, blanking transitions, and writes around fetch boundaries.
 
-**A full pending-write log can lose pixel timing.** When its 16,384-entry log fills, `Ppu::EnqueueWrite` replays queued writes immediately up to the new write's time. The writes are retained, but pixels not yet emitted can observe state too early. Preserve dot-order rendering when draining a full log, and test a write-heavy frame across the capacity boundary.
+**Partial-dot replay needs validation.** A full 16,384-entry log now catches up completed dots before draining the remaining writes. A register read or overflow can still drain through a timestamp inside an unfinished dot. [Issue #36](https://github.com/corwin-mcknight/pupsnes/issues/36) tracks whether the pending pixel can observe that state early.
 
 ## DMA, HDMA, and refresh scheduling
 
@@ -48,7 +48,7 @@ Two limits stay explicit. The section's byte-count arithmetic (`4n+2*(A&1)+1`) d
 
 **Sprite selection, fetch limits, and STAT77 — September 27, 2026.** Rotated OAM selection, the 32-sprite limit, reverse-order fetching with a separate 34-tile budget, off-screen clipping and X=-256 handling are implemented. Selection and two-word graphics fetches now run on the preceding line's dot timeline. Sampled tile rows remain latched; palette, screen/window enables and color math remain live. STAT77 raises overflow during preparation, preserves it through reads and VBlank, and clears it at frame start. OAM port increments affect rotation, and non-forced VBlank entry reloads the OAM address.
 
-**Twenty-three focused tests cover sprite limits and timing.** The [pipeline design and evidence](docs/obj-pipeline.md) describe the hardware diagnostic cases, timed sampling, and batching invariant. The first-pixel scanline snapshot has been removed. Active-display OAM redirection, VRAM port restrictions, interlaced OBJ and sub-dot blanking collisions remain part of the PPU access/sampling gap; the tests are not a new physical-console measurement.
+**Twenty-three focused tests cover sprite limits and timing.** The [pipeline design and evidence](docs/obj-pipeline.md) describe the hardware diagnostic cases, timed sampling, and batching invariant. The first-pixel scanline snapshot has been removed. Active-display OAM redirection, VRAM edge timing, interlaced OBJ and sub-dot blanking collisions remain part of the PPU access/sampling gap; the tests are not a new physical-console measurement.
 
 **WRAM data and address ports — September 12, 2026.** `$2180–$2183` now access the same memory as directly addressed WRAM, with a shared 17-bit address, automatic increment and wrap, and write-only address registers. DMA and forward HDMA suppress conflicting WRAM-to-WRAM port accesses without advancing the port address. Ten regression tests cover port behavior, CPU execution of uploaded code, valid DMA transfers, and WRAM transfer conflicts. The broader DMA scheduling gaps above remain open.
 
