@@ -7,6 +7,7 @@
 
 #include "pupsnes/core/device.h"
 #include "pupsnes/core/emu_event.h"
+#include "pupsnes/hw/sppu/pixel_format.h"
 #include "pupsnes/hw/sppu/ppu_regs.h"
 
 namespace pupsnes {
@@ -14,9 +15,9 @@ namespace pupsnes {
 class SystemBus;
 
 // View over one of the PPU's two framebuffers, handed to the frontend via the
-// SNES::FireFrameReady callback. Pixel stride is the full H-grid width; the
+// SNES::FireFrameReady callback. Stride can include blanking or padding; the
 // consumer typically only reads the first `width` pixels per row (the current
-// logical mode width, e.g. 256 for Mode 0-6 / 512 for mode 5/6). `height`
+// logical mode width, e.g. 512 for Modes 5/6, otherwise 256). `height`
 // reflects the current overscan/interlace state.
 struct FrameBufferView {
   const uint16_t* pixels;  // BGR555
@@ -116,8 +117,10 @@ class Ppu : public Device {
   [[nodiscard]] const uint16_t* GetFrontBuffer() const { return front_buffer_->data(); }
   [[nodiscard]] const uint16_t* GetBackBuffer() const { return back_buffer_->data(); }
 
-  // Construct a view over the current front buffer using the dynamic logical
-  // dimensions (256 × 224/239 today; wider when interlace/hires land later).
+  // The raw grids hold main pixels. The debugger also needs even samples.
+  [[nodiscard]] const uint16_t* GetEvenBuffer() const { return even_buffer_->data(); }
+  [[nodiscard]] bool IsHires() const { return bg_mode_ == 5U || bg_mode_ == 6U; }
+  // Completed display image, including mixed-resolution lines.
   [[nodiscard]] FrameBufferView BuildFrontView() const;
 
   // Drawn-mask accessor — one bit per framebuffer pixel, set when CatchUpTo
@@ -143,6 +146,7 @@ class Ppu : public Device {
   [[nodiscard]] bool GetForceOverscanDraw() const { return force_overscan_draw_; }
   [[nodiscard]] uint32_t GetDotH() const { return h_; }
   [[nodiscard]] uint32_t GetDotV() const { return v_; }
+  [[nodiscard]] bool IsInterlaced() const { return interlace_; }
   [[nodiscard]] bool GetField() const { return field_; }
   [[nodiscard]] uint16_t GetOphct() const { return ophct_; }
   [[nodiscard]] uint16_t GetOpvct() const { return opvct_; }
@@ -214,8 +218,16 @@ class Ppu : public Device {
   }
 
   // Pure timing helpers — exposed for tests and the debugger time display.
-  // NTSC non-interlace only in v1; PAL / interlaced long-line support lands
-  // with the timing overhaul later.
+  // NTSC field zero gains a line in interlace. Neither field has a short
+  // scanline there. Timing callers pass false to the progressive short-line
+  // helpers when interlaced.
+  [[nodiscard]] static constexpr uint32_t FieldLines(bool field, bool interlace) {
+    return sppu::regs::kLinesPerFrameNtsc + static_cast<uint32_t>(interlace && !field);
+  }
+  [[nodiscard]] static constexpr TimeMasterT FieldPeriod(bool field, bool interlace) {
+    return static_cast<TimeMasterT>(FieldLines(field, interlace)) * sppu::regs::kNormalLineCycles -
+           (field && !interlace ? 4U : 0U);
+  }
   [[nodiscard]] static constexpr bool IsShortLine(uint32_t v, bool field) {
     // fullsnes: "On NTSC non-interlaced mode, V=240 becomes 1360 cycles on
     // every other frame." We flag the `field_=true` frame as the short one.
@@ -267,12 +279,7 @@ class Ppu : public Device {
   // (replay writes apply at the in-progress dot; the cursor IS the counter).
   [[nodiscard]] EmuEventHv CursorHv() const { return {static_cast<uint16_t>(v_), static_cast<uint16_t>(h_)}; }
 
-  // Frame length in master cycles, accounting for the short-line saving at
-  // V=240 on field=1 NTSC frames.
-  [[nodiscard]] TimeMasterT NextFramePeriod() const {
-    return static_cast<TimeMasterT>(sppu::regs::kLinesPerFrameNtsc) * sppu::regs::kNormalLineCycles -
-           (field_ ? 4U : 0U);
-  }
+  [[nodiscard]] TimeMasterT NextFramePeriod() const { return FieldPeriod(field_, interlace_); }
 
   // 64K-wrapped VRAM byte read; shared by FetchBgPixel and FetchObjPixel.
   [[nodiscard]] uint8_t GetVramByte(uint32_t addr) const { return (*vram_)[addr & 0xFFFFU]; }
@@ -528,6 +535,9 @@ class Ppu : public Device {
   uint16_t obj_region1_word_ = 0;
 
   // Decoded SETINI ($2133).
+  bool requested_interlace_ = false;
+  bool interlace_ = false;
+  bool front_interlace_ = false;
   bool obj_interlace_ = false;
   bool overscan_ = false;
   // Emulator-only override forcing the view to report 239 rows even when the
@@ -645,6 +655,15 @@ class Ppu : public Device {
 
   std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> front_buffer_;
   std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> back_buffer_;
+  using Display = std::array<uint16_t, sppu::kMaxLogicalPixels>;
+  std::unique_ptr<Display> display_ = std::make_unique<Display>();
+  std::unique_ptr<std::array<uint16_t, sppu::regs::kFrameBufferPixels>> even_buffer_ =
+      std::make_unique<std::array<uint16_t, sppu::regs::kFrameBufferPixels>>();
+  bool front_hires_ = false;
+  bool back_hires_ = false;
+  ResolvedPixel previous_main_{};
+  bool previous_window_ = false;
+  bool previous_transparent_ = false;
   // One bit per pixel; set by CatchUpTo when the dot is emitted. Cleared on
   // frame wrap. Lets the PPU panel overlay distinguish "drawn this frame" from
   // "stale from the previous frame."

@@ -134,6 +134,9 @@ void DrawDisplaySection(Ppu& ppu) {
   ImGui::TableSetupColumn("Value");
 
   TableRowText("BG mode", BgModeLabel(ppu.GetBgMode()));
+  TableRowText("Scan", ppu.IsInterlaced() ? "Interlaced" : "Progressive");
+  const auto view = ppu.BuildFrontView();
+  TableRowFmt("Completed image", "%u x %u", static_cast<unsigned>(view.width), static_cast<unsigned>(view.height));
   TableRowText("BG3 priority (Mode 1)", ppu.GetBg3Priority() ? "yes" : "no");
   TableRowText("Forced blank", ppu.IsForcedBlank() ? "yes" : "no");
   TableRowFmt("Brightness", "%u / 15", static_cast<unsigned>(ppu.GetBrightness()));
@@ -171,7 +174,9 @@ void DrawBackgroundsSection(const Ppu& ppu) {
     ImGui::TableSetColumnIndex(0);
     ImGui::Text("BG%u", static_cast<unsigned>(bg + 1U));
     ImGui::TableSetColumnIndex(1);
-    ImGui::TextUnformatted(ppu.GetBgTile16x16(bg) ? "16x16" : "8x8");
+    const bool tall = ppu.GetBgTile16x16(bg);
+    const bool wide = ppu.IsHires() ? bg < 2U : tall;
+    ImGui::Text("%ux%u", wide ? 16U : 8U, tall ? 16U : 8U);
     ImGui::TableSetColumnIndex(2);
     ImGui::TextUnformatted(BgLayoutLabel(ppu.GetBgTilemapLayout(bg)));
     ImGui::TableSetColumnIndex(3);
@@ -317,7 +322,7 @@ void DrawCgramPaletteSection(const Ppu& ppu) {
 }
 
 // GL texture carrying the last uploaded PPU front buffer. Lazily created,
-// resized when the PPU switches between 224 and 239 rows, and reused for
+// resized when the PPU changes resolution, and reused for
 // the lifetime of the app (the GL context reclaims it at shutdown).
 struct PreviewTexture {
   GLuint id = 0;
@@ -336,11 +341,10 @@ PreviewTexture& GetOverlayTexture() {
 }
 
 using sppu::Bgr555ToRgba8;
-using sppu::Expand5To8;
 using sppu::kMaxLogicalPixels;
 
 // CPU-side conversion buffer: BGR555 -> RGBA8. Sized for the max logical
-// view (256 × 239 with overscan); the unused tail doesn't cost anything.
+// view (512 × 478 with interlaced overscan); the unused tail doesn't cost anything.
 std::array<uint32_t, kMaxLogicalPixels>& GetScratchBuffer() {
   static std::array<uint32_t, kMaxLogicalPixels> buf{};
   return buf;
@@ -352,7 +356,7 @@ void UploadFrameToTexture(const FrameBufferView& view, bool darkened = false) {
   }
   const std::size_t pixel_count = static_cast<std::size_t>(view.width) * view.height;
   if (pixel_count > kMaxLogicalPixels) {
-    return;  // logical view shouldn't exceed 256×239; defend anyway
+    return;  // logical view shouldn't exceed 512×478; defend anyway
   }
 
   auto& scratch = GetScratchBuffer();
@@ -423,21 +427,20 @@ void UploadBackOverlayToTexture(const Ppu& ppu) {
   // Iterate using full-grid coordinates so back[] and mask[] indexing matches
   // the same origin as BuildFrontView / FramebufferIndexFor.
   for (uint32_t y_logical = 0; y_logical < view.height; ++y_logical) {
-    const uint32_t y_grid = y_logical + sppu::regs::kVisibleVStartNtsc;
-    const uint16_t* back_row = back + static_cast<std::size_t>(y_grid) * view.stride;
+    const bool woven = view.height > 239U;
+    const uint32_t y_grid = (woven ? y_logical / 2U : y_logical) + sppu::regs::kVisibleVStartNtsc;
+    const bool wide = view.width == 512U;
     uint32_t* dst_row = scratch.data() + static_cast<std::size_t>(y_logical) * view.width;
     for (uint32_t x_logical = 0; x_logical < view.width; ++x_logical) {
-      const uint32_t x_grid = x_logical + sppu::regs::kVisibleHStart;
-      const std::size_t idx = static_cast<std::size_t>(y_grid) * view.stride + x_grid;
+      const uint32_t x_grid = (wide ? x_logical / 2U : x_logical) + sppu::regs::kVisibleHStart;
+      const std::size_t idx = static_cast<std::size_t>(y_grid) * sppu::regs::kFrameBufferWidth + x_grid;
       const bool drawn = ((mask[idx >> 3U] >> (idx & 7U)) & 1U) != 0U;
-      if (!drawn) {
+      if (!drawn || (woven && (y_logical % 2U != static_cast<uint32_t>(ppu.GetField())))) {
         dst_row[x_logical] = 0;  // fully transparent
         continue;
       }
-      const uint32_t r = Expand5To8(static_cast<uint32_t>(back_row[x_grid]) & 0x1FU);
-      const uint32_t g = Expand5To8((static_cast<uint32_t>(back_row[x_grid]) >> 5U) & 0x1FU);
-      const uint32_t b = Expand5To8((static_cast<uint32_t>(back_row[x_grid]) >> 10U) & 0x1FU);
-      dst_row[x_logical] = r | (g << 8U) | (b << 16U) | (0xFFU << 24U);
+      const uint16_t sample = wide && x_logical % 2U == 0U ? ppu.GetEvenBuffer()[idx] : back[idx];
+      dst_row[x_logical] = Bgr555ToRgba8(sample);
     }
   }
 
@@ -492,17 +495,11 @@ void DrawFittedFramebuffer(const Ppu& ppu, bool show_in_progress) {
   }
 
   // Fit aspect within the available rect (both H and V), then center.
-  const float aspect = static_cast<float>(view.width) / static_cast<float>(view.height);
   const ImVec2 avail = ImGui::GetContentRegionAvail();
   if (avail.x <= 0.0F || avail.y <= 0.0F) {
     return;
   }
-  float w = avail.x;
-  float h = w / aspect;
-  if (h > avail.y) {
-    h = avail.y;
-    w = h * aspect;
-  }
+  const auto [w, h] = sppu::FitDisplay(view.width, view.height, avail.x, avail.y, false);
   const ImVec2 origin = ImGui::GetCursorPos();
   ImGui::SetCursorPos(ImVec2(origin.x + (avail.x - w) * 0.5F, origin.y + (avail.y - h) * 0.5F));
 

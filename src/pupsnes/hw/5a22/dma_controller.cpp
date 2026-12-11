@@ -179,7 +179,7 @@ void DmaController::OnHdmaSignal(TimeMasterT master_time) {
     // Use the same line timing as the PPU, anchored to this scheduled frame
     // rather than the PPU's possibly later lazy-replay cursor.
     const TimeMasterT next_frame =
-        Ppu::MasterCycleAt(0U, sppu::regs::kLinesPerFrameNtsc, hdma_frame_base_time_, hdma_frame_field_);
+        hdma_frame_base_time_ + Ppu::FieldPeriod(hdma_frame_field_, snes_->ppu->IsInterlaced());
     hdma_frame_field_ = !hdma_frame_field_;
     ScheduleNextHdmaInit(next_frame);
   } else {

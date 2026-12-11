@@ -281,3 +281,19 @@ TEST_CASE("IRQ delivery is blocked while P.I=1, delivered after CLI", "[unit][cp
   REQUIRE(regs.PC >= 0xA000U);
   REQUIRE(regs.PC < 0xA400U);
 }
+
+TEST_CASE("VTIME 262 becomes reachable only on long interlaced fields", "[unit][cpu_mmio][irq][hires]") {
+  ResetFixture f;
+  SetupSpinRomWithIrqVector(f, 0x8000U, 0xA000U, 0xA100U);
+  auto& snes = f.snes;
+  snes.Reset();
+  WriteBus(snes, 0x2133U, 1U, 0);
+  WriteBus(snes, 0x4209U, 6U, 0);
+  WriteBus(snes, 0x420AU, 1U, 0);
+  WriteBus(snes, 0x4200U, CpuMmio::kNmiTimenVIrqEnableMask, 0);
+  const auto match = 3U * kFrameNoOverscan;
+  RunTo(snes, match - 100U);
+  REQUIRE((ReadBus(snes, 0x4211U, snes.GetMasterTime()) & CpuMmio::kTimeUpFlagMask) == 0U);
+  RunTo(snes, match + 100U);
+  REQUIRE((ReadBus(snes, 0x4211U, snes.GetMasterTime()) & CpuMmio::kTimeUpFlagMask) != 0U);
+}
